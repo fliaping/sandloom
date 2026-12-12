@@ -290,6 +290,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "epoch": service.worker_epoch,
                 "endpoint": config.worker_endpoint,
                 "storage_mode": "shared" if config.shared_root else "local",
+                "workspace_backend": (
+                    "layerfs" if config.workspace_backend == "layerfs" else "directory"
+                ),
+                **(
+                    {
+                        "layerfs": {
+                            "store": ("postgresql" if config.layerfs_postgres_url else "sqlite"),
+                            "shared_across_workers": bool(config.layerfs_postgres_url),
+                        }
+                    }
+                    if config.workspace_backend == "layerfs"
+                    else {}
+                ),
                 "running_sessions": len(service.runtime.sandboxes),
                 "running_execs": len(service.runtime.processes),
                 "capabilities": service.capabilities,

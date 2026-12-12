@@ -645,6 +645,7 @@ class TemplateManager:
         source_sandbox_id: str | None = None,
         labels: dict[str, str] | None = None,
         mount_target: str | None = None,
+        source_is_archive: bool = False,
     ) -> TemplateRecord:
         """Snapshot a directory into an immutable, content-addressed template.
 
@@ -660,7 +661,13 @@ class TemplateManager:
         os.close(handle)
         archive = Path(raw_archive)
         try:
-            digest, size = archive_directory(source, archive, limits=self.snapshot_limits)
+            if source_is_archive:
+                # Already packed, by a helper running as the sandbox UID.
+                assert isinstance(source, Path)
+                shutil.copyfile(source, archive)
+                digest, size = digest_of_file(archive), archive.stat().st_size
+            else:
+                digest, size = archive_directory(source, archive, limits=self.snapshot_limits)
             if self.max_archive_bytes is not None and size > self.max_archive_bytes:
                 raise TemplateError(
                     f"template {name} archive is {size} bytes, "

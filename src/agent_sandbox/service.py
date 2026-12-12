@@ -949,6 +949,18 @@ class SandboxService:
             return original, bump, "reuse"
         if route.storage_mode == "shared":
             return await self.registry.select(profile_hash=profile_hash), True, "reuse"
+        if self.settings.workspace_backend == "layerfs" and self.settings.layerfs_postgres_url:
+            # The committed workspace is in the shared LayerFS Store, so any
+            # worker can mount it. A snapshot, when there is one, carries
+            # /home and /envs.
+            candidate = await self.registry.select(
+                profile_hash=profile_hash,
+                exclude={route.worker_id} if route.worker_id else None,
+            )
+            restore = (
+                "snapshot" if await self._dormant_snapshot_exists(route.sandbox_id) else "layerfs"
+            )
+            return candidate, True, restore
         if await self._dormant_snapshot_exists(route.sandbox_id):
             candidate = await self.registry.select(
                 profile_hash=profile_hash,

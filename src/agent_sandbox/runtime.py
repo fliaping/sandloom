@@ -13,6 +13,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
@@ -50,6 +51,7 @@ from .cgroups import (
 from .config import Settings
 from .dormant import restore_snapshot, write_snapshot
 from .isolation_policy import negotiate_features
+from .layerfs import LayerfsBackend, LayerfsError
 from .schemas import ExecRequest, ExecResponse
 from .supervisor import DISK, SandboxSupervisor, can_read_foreign_io, disk_usage
 from .templates import (
@@ -61,6 +63,7 @@ from .templates import (
 )
 from .threading import complete_before_cancelling, complete_in_thread
 from .toolchain_probe import probe_toolchains
+from .uid_helper import run_as_uid
 from .workspace import WorkspaceFiles, open_directory, workspace_parts
 
 logger = logging.getLogger(__name__)
@@ -296,6 +299,24 @@ class SandboxRuntime:
             kill_uid=self._kill_uid,
         )
         self.cgroups.detail = "disabled by SANDBOX_CGROUP_MODE=off"
+        self.layerfs: LayerfsBackend | None = None
+        if settings.workspace_backend == "layerfs":
+            self.layerfs = LayerfsBackend(
+                binary=settings.layerfs_binary,
+                home_root=settings.layerfs_home_root,
+                store=settings.layerfs_store,
+                postgres_url=settings.layerfs_postgres_url,
+                postgres_user=settings.layerfs_postgres_user,
+                postgres_password=settings.layerfs_postgres_password,
+                setpriv_path=settings.setpriv_path,
+            )
+            self.layerfs.check()
+            self.supervisor.usage_fn = self._disk_usage
+            self.supervisor.skip_layerfs_services = True
+        elif settings.workspace_backend:
+            raise ValueError(
+                f"SANDBOX_WORKSPACE_BACKEND must be empty or 'layerfs', not {settings.workspace_backend!r}"
+            )
         self._exec_cgroups: dict[tuple[str, str], Path] = {}
 
     def _setup_cgroups(self) -> None:
@@ -613,12 +634,20 @@ class SandboxRuntime:
             raise RuntimeError("the sandbox root may not be a symlink")
         names = ("workspace", "home", "cache", "envs", "logs")
         if root_existed:
-            _validate_top_level(root, uid, names)
+            _validate_top_level(
+                root,
+                uid,
+                names,
+                skip_workspace=self.layerfs is not None
+                and self.layerfs.is_mounted(root / "workspace"),
+            )
         else:
             for name in names:
                 (root / name).mkdir(exist_ok=True)
             _initialize_top_level(root, uid, names)
         sandbox = LocalSandbox(sandbox_id=sandbox_id, generation=generation, uid=uid, root=root)
+        if self.layerfs is not None:
+            self.layerfs.mount(sandbox_id, uid, sandbox.workspace)
         self.sandboxes[sandbox_id] = sandbox
         self.touch(sandbox_id)
         return sandbox
@@ -632,7 +661,13 @@ class SandboxRuntime:
     async def execute(self, sandbox: LocalSandbox, request: ExecRequest) -> ExecResponse:
         self.get(sandbox.sandbox_id, sandbox.generation)
         with self._execution_lock(sandbox, request.exec_scope):
-            return await self._execute_locked(sandbox, request)
+            response = await self._execute_locked(sandbox, request)
+        if self.layerfs is not None:
+            # Scoped executions run concurrently; commit once none is running,
+            # so a commit never captures half of another scope's writes.
+            if not self._has_processes(sandbox.sandbox_id):
+                await asyncio.to_thread(self._layerfs_commit, sandbox)
+        return response
 
     @contextlib.contextmanager
     def _execution_lock(self, sandbox: LocalSandbox, exec_scope: str | None) -> Iterator[None]:
@@ -908,6 +943,19 @@ class SandboxRuntime:
             with self._execution_lock(sandbox, None):
                 source = _resolve_sandbox_path(sandbox, source_path)
                 parts = source.relative_to(sandbox.root).parts
+                if (
+                    self.layerfs is not None
+                    and parts
+                    and parts[0] == "workspace"
+                    and self.layerfs.is_mounted(sandbox.workspace)
+                ):
+                    return self._build_template_as_uid(
+                        sandbox,
+                        parts,
+                        name=name,
+                        description=description,
+                        labels=labels,
+                    )
                 with contextlib.ExitStack() as stack:
                     try:
                         directory = stack.enter_context(open_directory(sandbox.root, parts))
@@ -923,6 +971,60 @@ class SandboxRuntime:
                         labels=labels,
                         mount_target=f"{TEMPLATE_MOUNT_ROOT}/{name}",
                     )
+
+    def _build_template_as_uid(
+        self,
+        sandbox: LocalSandbox,
+        parts: tuple[str, ...],
+        *,
+        name: str,
+        description: str,
+        labels: dict[str, str] | None,
+    ) -> TemplateRecord:
+        """Package a LayerFS workspace path, which only the sandbox UID can read."""
+        staging = self.templates.cache.staging_root
+        staging.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix=f"uid-{name}-"[:60], dir=staging))
+        try:
+            os.chown(scratch, sandbox.uid, sandbox.uid)
+            archive = scratch / "template.tar.gz"
+            limits = self.templates.snapshot_limits
+            try:
+                self._uid_call(
+                    sandbox.uid,
+                    {
+                        "op": "archive",
+                        "root": str(sandbox.root),
+                        "parts": list(parts),
+                        "archive": str(archive),
+                        "limits": {
+                            "max_source_bytes": limits.max_source_bytes,
+                            "max_archive_bytes": limits.max_archive_bytes,
+                            "max_entries": limits.max_entries,
+                            "max_depth": limits.max_depth,
+                            "timeout_seconds": limits.timeout_seconds,
+                        },
+                    },
+                )
+            except (OSError, RuntimeError) as exc:
+                if isinstance(exc, ValueError):
+                    raise
+                raise RuntimeError("SANDBOX_TEMPLATE_SOURCE_NOT_A_DIRECTORY") from exc
+            # The archive was written by the sandbox UID; hand it back before
+            # the manager reads and uploads it.
+            os.chown(archive, 0, 0)
+            os.chmod(archive, 0o600)
+            return self.templates.build(
+                name=name,
+                source=archive,
+                description=description,
+                source_sandbox_id=sandbox.sandbox_id,
+                labels=labels,
+                mount_target=f"{TEMPLATE_MOUNT_ROOT}/{name}",
+                source_is_archive=True,
+            )
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
 
     def _check_not_dormant(self, sandbox: LocalSandbox) -> None:
         if sandbox.sandbox_id in self.dormant:
@@ -1011,6 +1113,8 @@ class SandboxRuntime:
             root = (
                 sandbox.root if sandbox else _sandbox_root(self.settings.workspace_root, sandbox_id)
             )
+            if self.layerfs is not None and root.exists():
+                self._layerfs_release(sandbox_id, root, sandbox)
             if root.exists():
                 trash_root = self.settings.workspace_root / ".trash"
                 trash_root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1022,6 +1126,41 @@ class SandboxRuntime:
                     # on. Wait for the delete to finish there, so a rebuilt sandbox with
                     # the same id is not removed later by the background task.
                     shutil.rmtree(root, True)
+
+    def _layerfs_detach_local(self, root: Path) -> None:
+        assert self.layerfs is not None
+        workspace = root / "workspace"
+        if not self.layerfs.is_mounted(workspace):
+            return
+        try:
+            uid = root.stat().st_uid
+        except OSError:
+            return
+        if uid:
+            self.layerfs.unmount_target(uid, workspace)
+
+    def _layerfs_release(self, sandbox_id: str, root: Path, sandbox: LocalSandbox | None) -> None:
+        """Unmount the workspace and delete its LayerFS project."""
+        assert self.layerfs is not None
+        uid = sandbox.uid if sandbox is not None else None
+        if uid is None:
+            dormant = self.dormant.get(sandbox_id)
+            uid = dormant.uid if dormant is not None else None
+        if uid is None:
+            try:
+                uid = root.stat().st_uid
+            except OSError:
+                return
+        if not uid:
+            return
+        workspace = root / "workspace"
+        try:
+            if self.layerfs.is_mounted(workspace):
+                self.layerfs.unmount(uid)
+                self.layerfs.unmount_target(uid, workspace)
+            self.layerfs.delete_project(sandbox_id, uid)
+        except LayerfsError:
+            logger.warning("could not delete the LayerFS project of %s", sandbox_id, exc_info=True)
 
     # ── suspend and resume ──
     #
@@ -1063,6 +1202,12 @@ class SandboxRuntime:
                     if self._has_processes(sandbox_id):
                         raise RuntimeError("SANDBOX_SUSPEND_BUSY")
                     store = self.templates.object_store
+                    if self.layerfs is not None:
+                        # The workspace lives in the Store once committed; only
+                        # /home and /envs may need the object store.
+                        self.layerfs.commit(sandbox.uid, "sandloom suspend")
+                        self.layerfs.unmount(sandbox.uid)
+                        self.layerfs.unmount_target(sandbox.uid, sandbox.workspace)
                     if snapshot:
                         if store is None:
                             raise RuntimeError("SANDBOX_SNAPSHOT_UNAVAILABLE")
@@ -1073,6 +1218,11 @@ class SandboxRuntime:
                             root=sandbox.root,
                             staging_root=self._staging_root(),
                             limits=self.templates.snapshot_limits,
+                            **(
+                                {"parts_to_archive": ("home", "envs")}
+                                if self.layerfs is not None
+                                else {}
+                            ),
                         )
                     self.sandboxes.pop(sandbox_id, None)
                     self.last_active_at.pop(sandbox_id, None)
@@ -1105,8 +1255,8 @@ class SandboxRuntime:
         whatever is local with the snapshot, which is what a sandbox moving to a
         different worker needs. Idempotent for an already registered sandbox.
         """
-        if restore not in {"reuse", "snapshot"}:
-            raise ValueError("restore must be 'reuse' or 'snapshot'")
+        if restore not in {"reuse", "snapshot", "layerfs"}:
+            raise ValueError("restore must be 'reuse', 'snapshot' or 'layerfs'")
         return await complete_in_thread(self._resume_sandbox, sandbox_id, generation, uid, restore)
 
     def _resume_sandbox(
@@ -1121,7 +1271,16 @@ class SandboxRuntime:
                 return existing, "active"
             root = _sandbox_root(self.settings.workspace_root, sandbox_id)
             source = "reused"
-            if restore == "snapshot" or not root.exists():
+            if self.layerfs is not None and (
+                restore in {"snapshot", "layerfs"} or not root.exists()
+            ):
+                # Another worker, or this one without the directory: /workspace
+                # comes from the LayerFS Store when the sandbox is mounted
+                # below. /home and /envs come from the object-store snapshot
+                # when there is one, otherwise they start empty.
+                self._restore_layerfs_locked(sandbox_id, uid, root, restore)
+                source = "restored"
+            elif restore == "snapshot" or not root.exists():
                 self._restore_locked(sandbox_id, uid, root)
                 source = "restored"
             dormant = self.dormant.pop(sandbox_id, None)
@@ -1154,6 +1313,31 @@ class SandboxRuntime:
             os.replace(staging, root)
         finally:
             shutil.rmtree(staging, ignore_errors=True)
+
+    def _restore_layerfs_locked(self, sandbox_id: str, uid: int, root: Path, restore: str) -> None:
+        store = self.templates.object_store
+        if (
+            root.exists()
+            and self.layerfs is not None
+            and self.layerfs.is_mounted(root / "workspace")
+        ):
+            self.layerfs.unmount_target(uid, root / "workspace")
+        if store is not None and restore == "snapshot":
+            try:
+                self._restore_locked(sandbox_id, uid, root)
+                return
+            except RuntimeError as exc:
+                if str(exc) != "SANDBOX_WORKSPACE_LOST":
+                    raise
+        if not self.disk_status()["available"]:
+            raise RuntimeError("SANDBOX_WORKER_DISK_PRESSURE")
+        if root.exists():
+            self._move_to_trash(sandbox_id, root)
+        root.mkdir(mode=0o700, parents=True)
+        names = ("workspace", "home", "cache", "envs", "logs")
+        for name in names:
+            (root / name).mkdir(exist_ok=True)
+        _initialize_top_level(root, uid, names)
 
     def _staging_root(self) -> Path:
         # Beside the sandboxes, so the final rename stays on one filesystem, and
@@ -1269,6 +1453,11 @@ class SandboxRuntime:
                     # is stale; it goes with the directory.
                     self.dormant.pop(sandbox_id, None)
                     self._attached_templates.pop(sandbox_id, None)
+                    if self.layerfs is not None and root.exists():
+                        # A mount left by a sandbox that moved or was released
+                        # while this worker was away. Only the local mount goes;
+                        # the project stays in the Store for its owner.
+                        self._layerfs_detach_local(root)
                     if root.exists() and (trashed := self._move_to_trash(sandbox_id, root)):
                         shutil.rmtree(trashed, True)
                     marker.unlink(missing_ok=True)
@@ -1285,6 +1474,12 @@ class SandboxRuntime:
         no PID scan can do race-free against a process that keeps forking.
         """
         if os.geteuid() != 0 or uid == os.geteuid():
+            return
+        if self.layerfs is not None:
+            # kill(-1) would also kill the LayerFS daemon and host worker that
+            # serve this UID's mount. Signal the sandbox's own processes one by
+            # one instead, and repeat so that processes forked meanwhile go too.
+            self._kill_uid_except_layerfs(uid)
             return
         for _ in range(3):
             with contextlib.suppress(OSError, subprocess.SubprocessError):
@@ -1307,6 +1502,19 @@ class SandboxRuntime:
                     timeout=10,
                     check=False,
                 )
+
+    def _kill_uid_except_layerfs(self, uid: int) -> None:
+        from .supervisor import is_layerfs_service
+        from .supervisor import processes_by_uid as _processes_by_uid
+
+        for _ in range(3):
+            pids = _processes_by_uid().get(uid, [])
+            targets = [pid for pid in pids if not is_layerfs_service(pid)]
+            if not targets:
+                return
+            for pid in targets:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
 
     def _has_processes(self, sandbox_id: str) -> bool:
         return any(sid == sandbox_id for sid, _ in self.processes) or bool(
@@ -1409,23 +1617,78 @@ class SandboxRuntime:
         self.cgroups.close()
         self.supervisor.stop()
 
+    # ── LayerFS workspace helpers ──
+
+    def _uid_call(self, uid: int, request: dict[str, Any]) -> Any:
+        return run_as_uid(self.settings.setpriv_path, uid, {**request, "uid": uid})
+
+    def _disk_usage(self, root: Path) -> int:
+        """Allocated bytes of a sandbox root, counting a LayerFS mount as its UID."""
+        if self.layerfs is None:
+            return disk_usage(root)
+        workspace = root / "workspace"
+        if not self.layerfs.is_mounted(workspace):
+            return disk_usage(root)
+        total = 0
+        try:
+            names = os.listdir(root)
+        except OSError:
+            return 0
+        for name in names:
+            if name != "workspace":
+                total += disk_usage(root / name)
+        try:
+            uid = root.stat().st_uid
+            total += int(self._uid_call(uid, {"op": "disk_usage", "root": str(workspace)}))
+        except (OSError, RuntimeError, ValueError):
+            logger.warning("could not measure a LayerFS workspace: %s", workspace)
+        return total
+
+    def _layerfs_commit(self, sandbox: LocalSandbox) -> None:
+        # Startup toolchain probes and any sandbox created outside LayerFS have
+        # an ordinary directory as /workspace; there is nothing to commit.
+        if self.layerfs is not None and self.layerfs.is_mounted(sandbox.workspace):
+            self.layerfs.commit(sandbox.uid)
+
+    def _files_call(self, sandbox: LocalSandbox, op: str, **kwargs: Any) -> Any:
+        return self._uid_call(
+            sandbox.uid, {"op": op, "workspace": str(sandbox.workspace), **kwargs}
+        )
+
     async def write_file(self, sandbox: LocalSandbox, path: str, content_base64: str) -> None:
         content = base64.b64decode(content_base64, validate=True)
         if len(content) > self.settings.max_file_api_bytes:
             raise ValueError("file exceeds the sandbox File API size limit")
         limit = self.settings.disk_limit_bytes
-        if limit and await asyncio.to_thread(disk_usage, sandbox.root) + len(content) > limit:
+        if limit and await asyncio.to_thread(self._disk_usage, sandbox.root) + len(content) > limit:
             raise RuntimeError("SANDBOX_DISK_QUOTA_EXCEEDED")
         with self._path_lock(sandbox, path):
-            WorkspaceFiles(sandbox.workspace, sandbox.uid).write(path, content)
+            if self.layerfs is not None:
+                await asyncio.to_thread(
+                    self._files_call, sandbox, "write", path=path, content=content_base64
+                )
+                await asyncio.to_thread(self._layerfs_commit, sandbox)
+            else:
+                WorkspaceFiles(sandbox.workspace, sandbox.uid).write(path, content)
         self.touch(sandbox.sandbox_id)
 
     async def read_file(self, sandbox: LocalSandbox, path: str) -> str:
         with self._path_lock(sandbox, path, shared=True):
-            data = WorkspaceFiles(sandbox.workspace, sandbox.uid).read(
-                path, self.settings.max_file_api_bytes
-            )
-            content = base64.b64encode(data).decode()
+            if self.layerfs is not None:
+                content = str(
+                    await asyncio.to_thread(
+                        self._files_call,
+                        sandbox,
+                        "read",
+                        path=path,
+                        limit=self.settings.max_file_api_bytes,
+                    )
+                )
+            else:
+                data = WorkspaceFiles(sandbox.workspace, sandbox.uid).read(
+                    path, self.settings.max_file_api_bytes
+                )
+                content = base64.b64encode(data).decode()
         self.touch(sandbox.sandbox_id)
         return content
 
@@ -1440,15 +1703,27 @@ class SandboxRuntime:
         walking pages would see entries shift between requests.
         """
         with self._path_lock(sandbox, path, shared=True):
-            entries, total, has_more = WorkspaceFiles(sandbox.workspace, sandbox.uid).list(
-                path, limit=limit, offset=offset
-            )
+            if self.layerfs is not None:
+                listed = await asyncio.to_thread(
+                    self._files_call, sandbox, "list", path=path, limit=limit, offset=offset
+                )
+                entries, total, has_more = listed["entries"], listed["total"], listed["has_more"]
+            else:
+                entries, total, has_more = WorkspaceFiles(sandbox.workspace, sandbox.uid).list(
+                    path, limit=limit, offset=offset
+                )
         self.touch(sandbox.sandbox_id)
         return entries, total, has_more
 
     async def make_directory(self, sandbox: LocalSandbox, path: str, *, parents: bool) -> None:
         with self._path_lock(sandbox, path):
-            WorkspaceFiles(sandbox.workspace, sandbox.uid).mkdir(path, parents=parents)
+            if self.layerfs is not None:
+                await asyncio.to_thread(
+                    self._files_call, sandbox, "mkdir", path=path, parents=parents
+                )
+                await asyncio.to_thread(self._layerfs_commit, sandbox)
+            else:
+                WorkspaceFiles(sandbox.workspace, sandbox.uid).mkdir(path, parents=parents)
         self.touch(sandbox.sandbox_id)
 
     async def delete_path(self, sandbox: LocalSandbox, path: str, *, recursive: bool) -> None:
@@ -1459,7 +1734,13 @@ class SandboxRuntime:
         alone.
         """
         with self._path_lock(sandbox, path):
-            WorkspaceFiles(sandbox.workspace, sandbox.uid).delete(path, recursive=recursive)
+            if self.layerfs is not None:
+                await asyncio.to_thread(
+                    self._files_call, sandbox, "delete", path=path, recursive=recursive
+                )
+                await asyncio.to_thread(self._layerfs_commit, sandbox)
+            else:
+                WorkspaceFiles(sandbox.workspace, sandbox.uid).delete(path, recursive=recursive)
         self.touch(sandbox.sandbox_id)
 
     async def move_path(
@@ -1480,9 +1761,20 @@ class SandboxRuntime:
             "/workspace/" + "/".join(workspace_parts(path)) for path in (source, destination)
         )
         with self._path_lock(sandbox, first), self._path_lock(sandbox, second):
-            WorkspaceFiles(sandbox.workspace, sandbox.uid).move(
-                source, destination, overwrite=overwrite
-            )
+            if self.layerfs is not None:
+                await asyncio.to_thread(
+                    self._files_call,
+                    sandbox,
+                    "move",
+                    source=source,
+                    destination=destination,
+                    overwrite=overwrite,
+                )
+                await asyncio.to_thread(self._layerfs_commit, sandbox)
+            else:
+                WorkspaceFiles(sandbox.workspace, sandbox.uid).move(
+                    source, destination, overwrite=overwrite
+                )
         self.touch(sandbox.sandbox_id)
 
     def touch(self, sandbox_id: str) -> None:
@@ -1566,8 +1858,14 @@ def _initialize_top_level(root: Path, uid: int, names: tuple[str, ...]) -> None:
         os.chmod(path, 0o700)
 
 
-def _validate_top_level(root: Path, uid: int, names: tuple[str, ...]) -> None:
+def _validate_top_level(
+    root: Path, uid: int, names: tuple[str, ...], *, skip_workspace: bool = False
+) -> None:
     for path in (root, *(root / name for name in names)):
+        if skip_workspace and path == root / "workspace":
+            # A live LayerFS mount owned by the sandbox UID: root cannot stat it,
+            # and the mount itself is the validation.
+            continue
         if path.is_symlink() or not path.is_dir():
             raise RuntimeError(f"sandbox top-level directory is illegal or missing: {path}")
         if path.stat(follow_symlinks=False).st_uid != uid:
