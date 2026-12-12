@@ -59,7 +59,33 @@ class _Watched:
     io_budget: list[float] = field(default_factory=lambda: [0.0, 0.0])
 
 
-def processes_by_uid(proc: Path = Path("/proc")) -> dict[int, list[int]]:
+def is_layerfs_service(pid: int, proc: Path = Path("/proc")) -> bool:
+    """Whether pid is a LayerFS daemon or host worker serving a sandbox UID.
+
+    Those run as the sandbox UID but outside the sandbox's execution cgroups
+    (/sandboxes/<id>/...), in the worker's own cgroup. A sandbox process cannot
+    leave its execution cgroup, so matching both keeps a command from passing
+    itself off as a LayerFS service to escape a kill. Without cgroups every
+    process shares one cgroup and nothing is treated as a service.
+    """
+    try:
+        cmdline = (proc / str(pid) / "cmdline").read_bytes()
+        cgroup = (proc / str(pid) / "cgroup").read_text()
+    except OSError:
+        return False
+    args = cmdline.split(b"\0")
+    service = b"layerfs-daemon" in args[0] or (
+        len(args) >= 3 and args[1:3] == [b"worker", b"--host"]
+    )
+    if not service:
+        return False
+    paths = [line.rsplit(":", 1)[-1] for line in cgroup.splitlines() if line]
+    return bool(paths) and not any("/sandboxes/" in path for path in paths)
+
+
+def processes_by_uid(
+    proc: Path = Path("/proc"), *, skip_layerfs_services: bool = False
+) -> dict[int, list[int]]:
     found: dict[int, list[int]] = {}
     for entry in os.scandir(proc):
         if not entry.name.isdigit():
@@ -72,6 +98,8 @@ def processes_by_uid(proc: Path = Path("/proc")) -> dict[int, list[int]]:
                     if line.startswith("Uid:"):
                         uid = int(line.split()[1])
                         break
+            if skip_layerfs_services and is_layerfs_service(int(entry.name), proc):
+                continue
             found.setdefault(uid, []).append(int(entry.name))
     return found
 
@@ -202,6 +230,10 @@ class SandboxSupervisor:
         self._kill_uid = kill_uid
         self._lock = threading.Lock()
         self._watched: dict[str, _Watched] = {}
+        # Replaced by a workspace backend whose files root cannot read.
+        self.usage_fn: Callable[[Path], int] = disk_usage
+        # Set by the LayerFS backend: its daemons run as the sandbox UID.
+        self.skip_layerfs_services = False
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
 
@@ -262,7 +294,7 @@ class SandboxSupervisor:
         """For File API writes: would ``extra`` more bytes exceed the quota?"""
         if not self.disk_bytes:
             return False
-        return disk_usage(root) + extra > self.disk_bytes
+        return self.usage_fn(root) + extra > self.disk_bytes
 
     # ── the loop ──
 
@@ -276,6 +308,16 @@ class SandboxSupervisor:
             except Exception:  # never let the supervisor die
                 logger.exception("sandbox supervisor tick failed")
 
+    def _by_uid(self, uid: int) -> list[int]:
+        if self.skip_layerfs_services:
+            return by_uid_for(uid, skip_layerfs_services=True)
+        return by_uid_for(uid)
+
+    def _processes_by_uid(self) -> dict[int, list[int]]:
+        if self.skip_layerfs_services:
+            return processes_by_uid(skip_layerfs_services=True)
+        return processes_by_uid()
+
     def _tick(self, elapsed: float, now: float) -> None:
         with self._lock:
             active = {sid: w for sid, w in self._watched.items() if w.execs}
@@ -284,7 +326,7 @@ class SandboxSupervisor:
         need_procs = bool(
             self.memory_bytes or self.cpu_cores or self.io_read_bps or self.io_write_bps
         )
-        by_uid = processes_by_uid() if need_procs else {}
+        by_uid = self._processes_by_uid() if need_procs else {}
         for sandbox_id, watched in active.items():
             pids = by_uid.get(watched.uid, [])
             if self.memory_bytes and pids:
@@ -308,12 +350,16 @@ class SandboxSupervisor:
                 self._throttle(watched, pids, throttle)
             if self.disk_bytes and now - watched.disk_checked >= self.disk_interval:
                 watched.disk_checked = now
-                used = disk_usage(watched.root)
+                used = self.usage_fn(watched.root)
                 growing = used > watched.disk_used
                 watched.disk_used = used
                 if used > self.disk_bytes and growing:
                     logger.warning("sandbox %s exceeds its disk quota; killing", sandbox_id)
-                    self._kill(watched, pids or by_uid_for(watched.uid), DISK)
+                    self._kill(
+                        watched,
+                        pids or self._by_uid(watched.uid),
+                        DISK,
+                    )
 
     def _io_over(self, watched: _Watched, pids: list[int], elapsed: float) -> bool:
         seen = {pid: process_io(pid) for pid in pids}
@@ -386,5 +432,5 @@ class SandboxSupervisor:
         }
 
 
-def by_uid_for(uid: int) -> list[int]:
-    return processes_by_uid().get(uid, [])
+def by_uid_for(uid: int, *, skip_layerfs_services: bool = False) -> list[int]:
+    return processes_by_uid(skip_layerfs_services=skip_layerfs_services).get(uid, [])

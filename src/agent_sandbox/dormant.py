@@ -85,6 +85,7 @@ def write_snapshot(
     root: Path,
     staging_root: Path,
     limits: ArchiveLimits,
+    parts_to_archive: tuple[str, ...] = SNAPSHOT_PARTS,
 ) -> dict[str, Any]:
     """Archive the stateful directories of `root` and publish a new manifest.
 
@@ -98,7 +99,7 @@ def write_snapshot(
     scratch = Path(tempfile.mkdtemp(prefix="dormant-", dir=staging_root))
     parts: dict[str, dict[str, Any]] = {}
     try:
-        for part in SNAPSHOT_PARTS:
+        for part in parts_to_archive:
             if not (root / part).is_dir():
                 continue
             archive = scratch / f"{part}.tar.gz"

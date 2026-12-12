@@ -111,7 +111,7 @@ class SuspendResponse(BaseModel):
 class ResumeLocalRequest(CreateSandboxRequest):
     """Worker protocol: register a dormant sandbox again."""
 
-    restore: Literal["reuse", "snapshot"] = "reuse"
+    restore: Literal["reuse", "snapshot", "layerfs"] = "reuse"
 
 
 class ResumeResponse(RouteResponse):

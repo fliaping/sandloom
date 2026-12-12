@@ -1,5 +1,30 @@
 ARG BASE_IMAGE=agent-sandbox-base:latest
+
+# Optional LayerFS workspace backend (docs/LAYERFS.md). Built from source at a
+# pinned commit, because LayerFS 2.0 publishes no binaries. The daemon must sit
+# at <bin dir>/../bundle/linux-<arch>/layerfs-daemon.
+FROM rust:1.85-bookworm AS layerfs-builder
+ARG LAYERFS_REPOSITORY=https://github.com/Ephemeral-AI-Lab/layerfs
+ARG LAYERFS_COMMIT=e581188f7756ead42b17369b010eaa0e7478a91a
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends pkg-config libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+RUN git clone ${LAYERFS_REPOSITORY} /src/layerfs \
+    && cd /src/layerfs \
+    && git checkout -q ${LAYERFS_COMMIT}
+RUN cd /src/layerfs \
+    && cargo build --locked --release -p layerfs-cli -p layerfs-daemon \
+    && mkdir -p /opt/layerfs/bin /opt/layerfs/bundle/linux-$(uname -m) \
+    && cp target/release/layerfs /opt/layerfs/bin/layerfs \
+    && cp target/release/layerfs-daemon /opt/layerfs/bundle/linux-$(uname -m)/layerfs-daemon
+
 FROM ${BASE_IMAGE}
+
+COPY --from=layerfs-builder /opt/layerfs /opt/layerfs
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends fuse3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && test -u /usr/bin/fusermount3
 
 LABEL org.opencontainers.image.title="Sandloom"
 

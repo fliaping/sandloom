@@ -68,6 +68,17 @@ class Settings(BaseSettings):
 
     local_root: Path = Path("/var/lib/agent-sandbox/sandboxes")
     shared_root: Path | None = None
+    # Optional LayerFS workspace backend: "" (off) or "layerfs".
+    workspace_backend: str = ""
+    layerfs_binary: Path = Path("/opt/layerfs/bin/layerfs")
+    # One LayerFS home per sandbox UID, owned by that UID.
+    layerfs_home_root: Path = Path("/var/lib/agent-sandbox/layerfs")
+    layerfs_store: str = "sandloom"
+    # PostgreSQL Store shared by all workers. Empty means a SQLite Store per
+    # UID home, which only this worker can read.
+    layerfs_postgres_url: str = ""
+    layerfs_postgres_user: str = ""
+    layerfs_postgres_password: str = ""
     uid_start: int = 20000
     uid_end: int = 59999
     idle_ttl_seconds: int = 1800

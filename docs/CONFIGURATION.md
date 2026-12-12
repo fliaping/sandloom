@@ -94,6 +94,13 @@ profile identity.
 | --- | --- | --- |
 | `SANDBOX_LOCAL_ROOT` | `/var/lib/agent-sandbox/sandboxes` | Where sandbox directories are created. May not be a symlink, and must be writable. |
 | `SANDBOX_SHARED_ROOT` | unset | A shared read-write directory (an RWX volume). When set it becomes the workspace root in place of `SANDBOX_LOCAL_ROOT`. |
+| `SANDBOX_WORKSPACE_BACKEND` | empty | Empty keeps each `/workspace` as a directory on local or shared storage. `layerfs` mounts a LayerFS workspace at `/workspace` instead; see [LayerFS workspaces](LAYERFS.md). |
+| `SANDBOX_LAYERFS_BINARY` | `/opt/layerfs/bin/layerfs` | The LayerFS 2.0 command. Its daemon must be at `<binary>/../../bundle/linux-<arch>/layerfs-daemon`, which is where the image puts it. |
+| `SANDBOX_LAYERFS_HOME_ROOT` | `/var/lib/agent-sandbox/layerfs` | Holds one LayerFS home per sandbox UID, owned by that UID. Keep it on the worker's own disk. |
+| `SANDBOX_LAYERFS_STORE` | `sandloom` | Name of the LayerFS Store in each home. |
+| `SANDBOX_LAYERFS_POSTGRES_URL` | empty | PostgreSQL URL of the Store shared by every worker, such as `postgres://db:5432/layerfs`. Empty uses a SQLite Store per UID home, which only this worker reads, so a suspended sandbox can only resume on its own worker. |
+| `SANDBOX_LAYERFS_POSTGRES_USER` | empty | PostgreSQL user for that Store. |
+| `SANDBOX_LAYERFS_POSTGRES_PASSWORD` | empty | PostgreSQL password for that Store. |
 | `SANDBOX_UID_START` | `20000` | First uid handed to a sandbox. |
 | `SANDBOX_UID_END` | `59999` | Last one. Must be at least `SANDBOX_UID_START`, which must be at least 1. |
 | `SANDBOX_IDLE_TTL_SECONDS` | `1800` | A sandbox with no activity for this long is reclaimed. |
