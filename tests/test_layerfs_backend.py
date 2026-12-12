@@ -161,7 +161,7 @@ def test_layerfs_services_are_told_apart_from_sandbox_processes(tmp_path: Path) 
         proc,
         10,
         5000,
-        ["/opt/layerfs/bundle/linux-x86_64/layerfs-daemon", "--config", "x"],
+        ["layerfs-daemon", "--config", "x"],
         "0::/worker",
     )
     _fake_proc(proc, 11, 5000, ["/proc/self/exe", "worker", "--host"], "0::/worker")
