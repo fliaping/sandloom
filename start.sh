@@ -32,7 +32,7 @@ fi
 SANDBOX_ROOT="${SANDBOX_SHARED_ROOT:-${SANDBOX_LOCAL_ROOT:-/var/lib/agent-sandbox/sandboxes}}"
 mkdir -p "${SANDBOX_ROOT}"
 
-for executable in /app/.venv/bin/python /usr/bin/bwrap /usr/bin/setpriv /usr/bin/prlimit; do
+for executable in /app/sandloom /usr/bin/bwrap /usr/bin/setpriv /usr/bin/prlimit; do
     if [ ! -x "${executable}" ]; then
         echo "required executable is missing: ${executable}" >&2
         exit 3
@@ -40,6 +40,6 @@ for executable in /app/.venv/bin/python /usr/bin/bwrap /usr/bin/setpriv /usr/bin
 done
 
 echo "agent-sandbox port=${SANDBOX_PORT} advertise_host=${SANDBOX_ADVERTISE_HOST}"
-echo "agent-sandbox,status=starting,phase=exec_python,port=${SANDBOX_PORT}" >> "${STARTUP_LOG}"
+echo "agent-sandbox,status=starting,phase=exec_sandloom,port=${SANDBOX_PORT}" >> "${STARTUP_LOG}"
 cd /app
-exec /app/.venv/bin/python -m agent_sandbox.main
+exec /app/sandloom

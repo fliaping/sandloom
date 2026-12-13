@@ -129,7 +129,7 @@ _BENIGN = re.compile(
 # than a value. Without this the scanner drowns in lockfile noise — a registry
 # path or a wheel hash reads as high-entropy — and a scanner that cries wolf
 # on 1000 lines is one nobody will act on.
-_BENIGN_LINE = re.compile(r"://|sha256|sha512|integrity|hash\s*=|wheel\s*=|\.whl|\.tar\.gz", re.I)
+_BENIGN_LINE = re.compile(r"://|sha256|sha512|\bh1:|integrity|hash\s*=|wheel\s*=|\.whl|\.tar\.gz", re.I)
 
 
 def _marker_pattern(marker: str) -> re.Pattern[str]:
