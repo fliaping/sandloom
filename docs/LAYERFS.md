@@ -27,58 +27,115 @@ shared directories, and the object-store snapshots described in
   so the path-escape protections are unchanged.
 - Commands run inside Bubblewrap as before, after `setpriv` to the sandbox UID,
   and see the mount as `/workspace`.
-- The workspace is committed to the Store after every exec (once no scoped
-  execution of that sandbox is still running) and after every File API change.
-- **Suspend** commits, then unmounts. **Resume** mounts the branch again, on the
-  same worker or on another one. **Release** unmounts and deletes the project.
+- The workspace is committed to the Store after every exec (while still holding
+  the execution lock, once no other scoped execution of that sandbox is running)
+  and after every File API change.
+- **Suspend** commits, archives `/home` and `/envs` if snapshotting is enabled,
+  and only then unmounts (so a failed snapshot leaves `/workspace` mounted and
+  the sandbox usable). **Resume** mounts the branch again, on the same worker or
+  on another one. **Release** unmounts and deletes the project (including from a
+  shared PostgreSQL Store when the original worker is gone). **Shutdown**
+  best-effort commits and unmounts live workspaces.
 - `/home`, `/envs`, `/cache` and logs stay ordinary directories on the worker.
   When an object store is configured, a suspend snapshots `/home` and `/envs`
   there, and a resume on another worker restores them. `/workspace` is not part
   of that snapshot.
 
-## The worker container needs `CAP_SYS_ADMIN`
+## Container privileges: unprivileged (default) vs `CAP_SYS_ADMIN`
 
-**Mounting LayerFS in a container needs `--cap-add SYS_ADMIN` in addition to
-`--device /dev/fuse`.** With `/dev/fuse` alone, creating a sandbox fails with
-`SANDBOX_LAYERFS_MOUNT_FAILED` (`fusermount3: mount failed: Operation not
-permitted`).
+LayerFS supports two mount modes, reported in `/healthz` as
+`worker.layerfs.mount_mode`:
 
-The cause, traced with `strace` on this host (Docker default capabilities,
-seccomp disabled, no AppArmor loaded): `fusermount3` is setuid root and opens
-`/dev/fuse` successfully, but its `mount("layerfs", ..., "fuse", ...)` call
-returns `EPERM`. A setuid helper cannot gain a capability that is missing from
-the container's capability bounding set, and Docker leaves `CAP_SYS_ADMIN` out
-of that set by default. `--privileged` also works but grants far more.
+### 1. Unprivileged container (`mount_mode: "userns"`, recommended)
 
-Alternatives tried in a container with `/dev/fuse`, no `SYS_ADMIN` and no
-`--privileged`:
+**No `--cap-add SYS_ADMIN` and no `--privileged` are needed.** Only
+`--device /dev/fuse` and `--security-opt seccomp=unconfined` (which Bubblewrap
+already needs) are required:
 
-| Approach | Result |
-| --- | --- |
-| setuid `fusermount3` as the sandbox UID | fails: `mount(2)` returns `EPERM` |
-| `fuse-overlayfs` (also uses `fusermount3`) | fails the same way |
-| new user namespace only | fails the same way: the container's mount namespace is owned by the initial user namespace |
-| new user namespace plus new mount namespace | the FUSE mount succeeds, but it is visible only inside that mount namespace; the container root cannot propagate mounts out (root is private, and changing propagation is denied), and LayerFS `--host` refuses to run as root, which the caller is inside a namespace mapped to root |
-| mount inside Bubblewrap's user namespace | fails: Bubblewrap empties the capability bounding set |
-| mount on the host and bind into the container, or pass a mounted fd | not verified; either needs a privileged process outside the container to perform the mount, so the deployment as a whole is not unprivileged |
+```bash
+docker run --device /dev/fuse --security-opt seccomp=unconfined \
+  -e SANDBOX_INTERNAL_TOKEN=... \
+  -e SANDBOX_WORKSPACE_BACKEND=layerfs \
+  -e SANDBOX_LAYERFS_POSTGRES_URL=postgres://db:5432/layerfs \
+  -e SANDBOX_LAYERFS_POSTGRES_USER=layerfs \
+  -e SANDBOX_LAYERFS_POSTGRES_PASSWORD=... \
+  sandloom
+```
 
-No approach tried mounts LayerFS inside a genuinely unprivileged container.
+Why this works without `CAP_SYS_ADMIN`:
+
+- Inside a default Docker container, `fusermount3` fails with `EPERM` because
+  setuid cannot gain `CAP_SYS_ADMIN` when it is absent from the container's
+  capability bounding set.
+- A single-UID `unshare --user --map-root-user --mount` avoids that, but maps
+  the caller to UID 0 (which LayerFS `--host` refuses) and hides mounts from the
+  rest of the worker.
+- Sandloom's root worker already has `CAP_SETUID` and `CAP_SETGID` in Docker's
+  default capability set. Before starting any threads (in `agent_sandbox.main`),
+  when `CAP_SYS_ADMIN` is absent from `CapEff`, the worker calls
+  `unshare(CLONE_NEWUSER | CLONE_NEWNS)` while a short-lived child writes a 1:1
+  identity `uid_map` and `gid_map` covering the container's mapped UID/GID range
+  (for example `0 0 4294967295`) and exits.
+- Inside that child user and mount namespace:
+  - `CAP_SYS_ADMIN` exists **only** inside the child user namespace (never on
+    the host or outer container), which the kernel restricts to userns-safe
+    operations such as FUSE (`FS_USERNS_MOUNT`) and `cgroup2`.
+  - Every sandbox UID (`20000..59999`) keeps its exact non-root identity, so
+    LayerFS `--host` runs normally as the sandbox UID and setuid `fusermount3`
+    succeeds.
+  - The worker, LayerFS daemons, `uid_helper`, `cgroups`, and Bubblewrap all
+    share this mount namespace, so mounts are immediately visible to all of
+    them.
+
+Limitations of `mount_mode: "userns"`:
+
+- Must enter the namespace while the worker process is single-threaded (handled
+  automatically by `python -m agent_sandbox.main` / `start.sh`).
+- Mounts live inside the worker's mount namespace, so an interactive
+  `docker exec` shell needs `nsenter -t 1 -m -U` to see live FUSE mounts.
+- Host policies that strip capabilities inside unprivileged user namespaces
+  (such as Ubuntu 24.04's `kernel.apparmor_restrict_unprivileged_userns=1`)
+  block this mode just as they block Bubblewrap; see [Isolation](ISOLATION.md).
+- Setuid `fusermount3` must be allowed to elevate within the namespace (not
+  blocked by `no-new-privileges:true` / Kubernetes `allowPrivilegeEscalation: false`
+  or a `nosuid` rootfs).
+
+### 2. Direct container capability (`mount_mode: "cap_sys_admin"`)
+
+When the worker container is started with `--cap-add SYS_ADMIN` (in addition to
+`--device /dev/fuse`), `CAP_SYS_ADMIN` is already in `CapEff`, so the worker
+skips creating a child user+mount namespace and mounts directly in the
+container's mount namespace:
+
+```bash
+docker run --device /dev/fuse --cap-add SYS_ADMIN --security-opt seccomp=unconfined \
+  -e SANDBOX_INTERNAL_TOKEN=... \
+  -e SANDBOX_WORKSPACE_BACKEND=layerfs \
+  -e SANDBOX_LAYERFS_POSTGRES_URL=postgres://db:5432/layerfs \
+  -e SANDBOX_LAYERFS_POSTGRES_USER=layerfs \
+  -e SANDBOX_LAYERFS_POSTGRES_PASSWORD=... \
+  sandloom
+```
+
+Tradeoff: initial-userns `CAP_SYS_ADMIN` is a broad container privilege
+(disallowed by Kubernetes Pod Security Standards `baseline` and `restricted`).
+Prefer `mount_mode: "userns"` unless your host forbids unprivileged user
+namespaces or you need mounts visible in the container's initial mount
+namespace.
 
 ## Requirements
 
-- The worker runs as root. It needs that to drop to sandbox UIDs and to add
-  passwd entries.
+- The worker runs as root (needs `CAP_SETUID` and `CAP_SETGID`, both in
+  Docker's default capability set) to drop to sandbox UIDs, write passwd
+  entries, and (in unprivileged mode) set up the identity-mapped user namespace.
 - `/dev/fuse` in the worker container: start it with `--device /dev/fuse`.
-- `CAP_SYS_ADMIN` in the worker container: start it with `--cap-add SYS_ADMIN`.
-  Inside a container, `fusermount3` fails with `mount failed: Operation not
-  permitted` without it, even though `fusermount3` is setuid. This is the same
-  capability the isolation tests already give the worker; the container does
-  not need `--privileged`. Keep `--security-opt seccomp=unconfined`, which
-  Bubblewrap needs anyway.
+- `--security-opt seccomp=unconfined` (which Bubblewrap needs anyway). Add
+  `--security-opt systempaths=unconfined` to also reach `standard` / `strict`
+  isolation (PID and cgroup namespaces).
 - `fuse3`, whose `fusermount3` is setuid root. The image installs it.
 - `fusermount3` refuses a UID that has no `/etc/passwd` entry. The worker adds
-  an entry `sbx<uid>` for a sandbox UID when it first prepares that UID, so
-  `/etc/passwd` and `/etc/group` must be writable by the worker.
+  an entry `sbx<uid>` to `/etc/passwd` and `/etc/group` when it first prepares
+  that UID, so both files must be writable by the worker.
 - The LayerFS binary and its daemon. The daemon must sit at
   `<binary dir>/../bundle/linux-<arch>/layerfs-daemon`.
 - For sharing across workers, a PostgreSQL database reachable from every worker.
@@ -96,19 +153,8 @@ No approach tried mounts LayerFS inside a genuinely unprivileged container.
 | `SANDBOX_LAYERFS_POSTGRES_PASSWORD` | empty | PostgreSQL password. |
 
 `/healthz` reports `worker.workspace_backend`, and with LayerFS a
-`worker.layerfs` object naming the Store kind and whether it is shared.
-
-Example worker:
-
-```bash
-docker run --device /dev/fuse --cap-add SYS_ADMIN --security-opt seccomp=unconfined \
-  -e SANDBOX_INTERNAL_TOKEN=... \
-  -e SANDBOX_WORKSPACE_BACKEND=layerfs \
-  -e SANDBOX_LAYERFS_POSTGRES_URL=postgres://db:5432/layerfs \
-  -e SANDBOX_LAYERFS_POSTGRES_USER=layerfs \
-  -e SANDBOX_LAYERFS_POSTGRES_PASSWORD=... \
-  sandloom
-```
+`worker.layerfs` object naming the Store kind, whether it is shared, and
+`mount_mode` (`"userns"` or `"cap_sys_admin"`).
 
 A home records the projects of a PostgreSQL Store when it connects, and does not
 see projects that another home creates later. Before it concludes that a
@@ -135,11 +181,19 @@ require.
 - **Disk quota** on the mount is measured by allocated blocks as the sandbox
   UID reports them, on the same periodic schedule as directories.
 - **Quota kills and LayerFS processes.** The LayerFS daemon and host worker of
-  a sandbox run as the sandbox UID. Enforcement that kills every process of
-  that UID therefore skips them, identified by their command line and by
-  running outside the sandbox execution cgroups (`/sandboxes/...`). This
-  relies on cgroups being enabled; with `SANDBOX_CGROUP_MODE=off`, a quota
-  kill can still stop the daemon and leave a dead mount.
+  a sandbox run as the sandbox UID. Enforcement that kills processes of that UID
+  skips them by verifying `/proc/<pid>/exe` against the host-only LayerFS binary
+  and daemon paths (which are never mounted inside Bubblewrap) and excluding any
+  process inside `/sandboxes/...` execution cgroups. Because `/proc/<pid>/exe`
+  cannot be forged by a sandbox command, this protects the daemon even with
+  `SANDBOX_CGROUP_MODE=off` without letting a sandbox command spoof `argv` to
+  evade kills.
+- **PID namespace recommended (`standard` or `strict` isolation).** Because the
+  LayerFS daemon runs as the sandbox's own UID, at `basic` isolation (no PID
+  namespace) a sandbox command can signal (`kill -9`) its own LayerFS daemon and
+  drop its own `/workspace` mount until recovery. Running at `standard` or
+  `strict` isolation (`--unshare-pid`) prevents sandbox processes from seeing or
+  signaling the daemon.
 - **LayerFS maturity.** LayerFS 2.0.0 is released as source only, its release
   gates were waived by its owner, and it claims no power-loss durability. Treat
   it as a young dependency and keep data you cannot rebuild elsewhere too.
@@ -147,6 +201,7 @@ require.
   on overlayfs, which is the usual container root filesystem ("does not carry
   SQLite locks between kernels"); put `SANDBOX_LAYERFS_HOME_ROOT` on ext4, xfs
   or btrfs, or use PostgreSQL, which works on any container filesystem.
-- **Worker restart.** A restarted worker loses its FUSE mounts. The next
-  resolve of a sandbox it owned creates it again, and the create mounts the
-  committed branch, clearing a dead mount first if one is left.
+- **Worker restart.** Graceful shutdown best-effort commits and unmounts active
+  workspaces. An ungraceful restart loses live FUSE mounts; the next resolve of
+  a sandbox it owned creates it again, clearing any dead mount first and
+  remounting the committed branch.

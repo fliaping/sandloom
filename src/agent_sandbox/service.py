@@ -721,7 +721,23 @@ class SandboxService:
             # Once a worker is unreachable, any instance can safely clean a shared
             # workspace, and a restarted instance with the same worker_id can also
             # clean up the local directories it left behind.
+            had_root = (self.settings.workspace_root / route.sandbox_id).exists()
             await self.runtime.destroy(route.sandbox_id)
+            if (
+                not had_root
+                and self.settings.workspace_backend == "layerfs"
+                and self.settings.layerfs_postgres_url
+            ):
+                delete_shared = getattr(self.runtime, "delete_shared_layerfs_project", None)
+                if callable(delete_shared):
+                    await asyncio.to_thread(delete_shared, route.sandbox_id, route.sandbox_uid)
+        elif self.settings.workspace_backend == "layerfs" and self.settings.layerfs_postgres_url:
+            # The workspace lives in the shared PostgreSQL LayerFS Store even
+            # though storage_mode is "local"; delete its project so a dead worker
+            # does not leak it.
+            delete_shared = getattr(self.runtime, "delete_shared_layerfs_project", None)
+            if callable(delete_shared):
+                await asyncio.to_thread(delete_shared, route.sandbox_id, route.sandbox_uid)
         await self.database.release_route(
             route.sandbox_id,
             route.generation,

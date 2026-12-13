@@ -40,7 +40,7 @@ from agent_sandbox_runtime import (
     BubblewrapCommandBuilder as SharedBubblewrapCommandBuilder,
 )
 
-from .archive import ArchiveLimits
+from .archive import ArchiveError, ArchiveLimits
 from .cgroups import (
     CgroupLimits,
     CgroupManager,
@@ -57,13 +57,14 @@ from .supervisor import DISK, SandboxSupervisor, can_read_foreign_io, disk_usage
 from .templates import (
     TEMPLATE_MOUNT_ROOT,
     LocalTemplateCache,
+    TemplateError,
     TemplateManager,
     TemplateRecord,
     template_object_store,
 )
 from .threading import complete_before_cancelling, complete_in_thread
 from .toolchain_probe import probe_toolchains
-from .uid_helper import run_as_uid
+from .uid_helper import SourceOpenError, run_as_uid
 from .workspace import WorkspaceFiles, open_directory, workspace_parts
 
 logger = logging.getLogger(__name__)
@@ -309,10 +310,13 @@ class SandboxRuntime:
                 postgres_user=settings.layerfs_postgres_user,
                 postgres_password=settings.layerfs_postgres_password,
                 setpriv_path=settings.setpriv_path,
+                uid_start=settings.uid_start,
+                uid_end=settings.uid_end,
             )
             self.layerfs.check()
             self.supervisor.usage_fn = self._disk_usage
             self.supervisor.skip_layerfs_services = True
+            self.supervisor.layerfs_executables = self.layerfs.trusted_executables
         elif settings.workspace_backend:
             raise ValueError(
                 f"SANDBOX_WORKSPACE_BACKEND must be empty or 'layerfs', not {settings.workspace_backend!r}"
@@ -662,10 +666,10 @@ class SandboxRuntime:
         self.get(sandbox.sandbox_id, sandbox.generation)
         with self._execution_lock(sandbox, request.exec_scope):
             response = await self._execute_locked(sandbox, request)
-        if self.layerfs is not None:
-            # Scoped executions run concurrently; commit once none is running,
-            # so a commit never captures half of another scope's writes.
-            if not self._has_processes(sandbox.sandbox_id):
+            if self.layerfs is not None and not self._has_processes(sandbox.sandbox_id):
+                # Commit while still holding the execution lock so suspend or
+                # destroy cannot unmount the workspace underneath the commit.
+                # Scoped executions run concurrently; commit once none is left.
                 await asyncio.to_thread(self._layerfs_commit, sandbox)
         return response
 
@@ -986,7 +990,8 @@ class SandboxRuntime:
         staging.mkdir(parents=True, exist_ok=True)
         scratch = Path(tempfile.mkdtemp(prefix=f"uid-{name}-"[:60], dir=staging))
         try:
-            os.chown(scratch, sandbox.uid, sandbox.uid)
+            if os.geteuid() == 0:
+                os.chown(scratch, sandbox.uid, sandbox.uid)
             archive = scratch / "template.tar.gz"
             limits = self.templates.snapshot_limits
             try:
@@ -1006,13 +1011,16 @@ class SandboxRuntime:
                         },
                     },
                 )
-            except (OSError, RuntimeError) as exc:
-                if isinstance(exc, ValueError):
-                    raise
+            except SourceOpenError as exc:
                 raise RuntimeError("SANDBOX_TEMPLATE_SOURCE_NOT_A_DIRECTORY") from exc
+            except ArchiveError as exc:
+                raise TemplateError(str(exc)) from exc
             # The archive was written by the sandbox UID; hand it back before
             # the manager reads and uploads it.
-            os.chown(archive, 0, 0)
+            if archive.is_symlink() or not archive.is_file():
+                raise TemplateError("template helper did not produce a regular archive file")
+            if os.geteuid() == 0:
+                os.chown(archive, 0, 0, follow_symlinks=False)
             os.chmod(archive, 0o600)
             return self.templates.build(
                 name=name,
@@ -1104,7 +1112,7 @@ class SandboxRuntime:
     def _remove_sandbox(self, sandbox_id: str, *, delete_files: bool) -> None:
         sandbox = self.sandboxes.pop(sandbox_id, None)
         self.last_active_at.pop(sandbox_id, None)
-        self.dormant.pop(sandbox_id, None)
+        dormant = self.dormant.pop(sandbox_id, None)
         # Unpin the revisions this sandbox held. Leaving them here would keep
         # every revision ever attached to this worker in the cache for as long
         # as the process lives, because pruning never evicts a pinned revision.
@@ -1113,8 +1121,8 @@ class SandboxRuntime:
             root = (
                 sandbox.root if sandbox else _sandbox_root(self.settings.workspace_root, sandbox_id)
             )
-            if self.layerfs is not None and root.exists():
-                self._layerfs_release(sandbox_id, root, sandbox)
+            if self.layerfs is not None:
+                self._layerfs_release(sandbox_id, root, sandbox, dormant=dormant)
             if root.exists():
                 trash_root = self.settings.workspace_root / ".trash"
                 trash_root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1137,15 +1145,21 @@ class SandboxRuntime:
         except OSError:
             return
         if uid:
-            self.layerfs.unmount_target(uid, workspace)
+            self.layerfs.unmount_target(uid, workspace, lazy_fallback=True)
 
-    def _layerfs_release(self, sandbox_id: str, root: Path, sandbox: LocalSandbox | None) -> None:
+    def _layerfs_release(
+        self,
+        sandbox_id: str,
+        root: Path,
+        sandbox: LocalSandbox | None,
+        *,
+        dormant: DormantSandbox | None = None,
+    ) -> None:
         """Unmount the workspace and delete its LayerFS project."""
         assert self.layerfs is not None
         uid = sandbox.uid if sandbox is not None else None
-        if uid is None:
-            dormant = self.dormant.get(sandbox_id)
-            uid = dormant.uid if dormant is not None else None
+        if uid is None and dormant is not None:
+            uid = dormant.uid
         if uid is None:
             try:
                 uid = root.stat().st_uid
@@ -1155,12 +1169,23 @@ class SandboxRuntime:
             return
         workspace = root / "workspace"
         try:
-            if self.layerfs.is_mounted(workspace):
+            if root.exists() and self.layerfs.is_mounted(workspace):
                 self.layerfs.unmount(uid)
-                self.layerfs.unmount_target(uid, workspace)
+                self.layerfs.unmount_target(uid, workspace, lazy_fallback=True)
             self.layerfs.delete_project(sandbox_id, uid)
         except LayerfsError:
             logger.warning("could not delete the LayerFS project of %s", sandbox_id, exc_info=True)
+
+    def delete_shared_layerfs_project(self, sandbox_id: str, uid: int) -> None:
+        """Delete a sandbox's project from a shared LayerFS Store (e.g. dead worker)."""
+        if self.layerfs is None or not self.layerfs.shared or not uid:
+            return
+        try:
+            self.layerfs.delete_project(sandbox_id, uid)
+        except LayerfsError:
+            logger.warning(
+                "could not delete shared LayerFS project of %s", sandbox_id, exc_info=True
+            )
 
     # ── suspend and resume ──
     #
@@ -1202,15 +1227,15 @@ class SandboxRuntime:
                     if self._has_processes(sandbox_id):
                         raise RuntimeError("SANDBOX_SUSPEND_BUSY")
                     store = self.templates.object_store
+                    if snapshot and store is None:
+                        raise RuntimeError("SANDBOX_SNAPSHOT_UNAVAILABLE")
                     if self.layerfs is not None:
-                        # The workspace lives in the Store once committed; only
-                        # /home and /envs may need the object store.
+                        # Commit before snapshotting, and unmount only after
+                        # write_snapshot succeeds: if the snapshot fails, the
+                        # route aborts back to READY with /workspace still mounted.
                         self.layerfs.commit(sandbox.uid, "sandloom suspend")
-                        self.layerfs.unmount(sandbox.uid)
-                        self.layerfs.unmount_target(sandbox.uid, sandbox.workspace)
                     if snapshot:
-                        if store is None:
-                            raise RuntimeError("SANDBOX_SNAPSHOT_UNAVAILABLE")
+                        assert store is not None
                         write_snapshot(
                             store,
                             sandbox_id=sandbox_id,
@@ -1223,6 +1248,11 @@ class SandboxRuntime:
                                 if self.layerfs is not None
                                 else {}
                             ),
+                        )
+                    if self.layerfs is not None:
+                        self.layerfs.unmount(sandbox.uid)
+                        self.layerfs.unmount_target(
+                            sandbox.uid, sandbox.workspace, lazy_fallback=True
                         )
                     self.sandboxes.pop(sandbox_id, None)
                     self.last_active_at.pop(sandbox_id, None)
@@ -1321,7 +1351,7 @@ class SandboxRuntime:
             and self.layerfs is not None
             and self.layerfs.is_mounted(root / "workspace")
         ):
-            self.layerfs.unmount_target(uid, root / "workspace")
+            self.layerfs.unmount_target(uid, root / "workspace", lazy_fallback=True)
         if store is not None and restore == "snapshot":
             try:
                 self._restore_locked(sandbox_id, uid, root)
@@ -1504,14 +1534,19 @@ class SandboxRuntime:
                 )
 
     def _kill_uid_except_layerfs(self, uid: int) -> None:
-        from .supervisor import is_layerfs_service
         from .supervisor import processes_by_uid as _processes_by_uid
 
+        executables = self.supervisor.layerfs_executables
         for _ in range(3):
-            pids = _processes_by_uid().get(uid, [])
-            targets = [pid for pid in pids if not is_layerfs_service(pid)]
+            targets = _processes_by_uid(
+                skip_layerfs_services=True,
+                layerfs_executables=executables,
+            ).get(uid, [])
             if not targets:
                 return
+            for pid in targets:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGSTOP)
             for pid in targets:
                 with contextlib.suppress(OSError):
                     os.kill(pid, signal.SIGKILL)
@@ -1598,6 +1633,8 @@ class SandboxRuntime:
                 if item is None or not item.snapshot or sandbox_id in self.sandboxes:
                     return False
                 root = _sandbox_root(self.settings.workspace_root, sandbox_id)
+                if self.layerfs is not None and root.exists():
+                    self._layerfs_detach_local(root)
                 if root.exists() and (trashed := self._move_to_trash(sandbox_id, root)):
                     # Removed now rather than by the next sweep: the point is
                     # to free the disk this cycle.
@@ -1612,10 +1649,34 @@ class SandboxRuntime:
         for process in list(self.processes.values()):
             await self._terminate(process)
         self.processes.clear()
-        for sandbox_id in list(self.sandboxes):
+        for sandbox_id, sandbox in list(self.sandboxes.items()):
             await asyncio.to_thread(self.cgroups.remove_sandbox, sandbox_id)
+            if self.layerfs is not None:
+                await asyncio.to_thread(self._layerfs_shutdown_sandbox, sandbox)
         self.cgroups.close()
         self.supervisor.stop()
+
+    def _layerfs_shutdown_sandbox(self, sandbox: LocalSandbox) -> None:
+        assert self.layerfs is not None
+        if not self.layerfs.is_mounted(sandbox.workspace):
+            return
+        try:
+            self.layerfs.commit(sandbox.uid, "sandloom shutdown")
+        except LayerfsError:
+            logger.warning(
+                "could not commit LayerFS workspace on shutdown: %s",
+                sandbox.sandbox_id,
+                exc_info=True,
+            )
+        try:
+            self.layerfs.unmount(sandbox.uid)
+            self.layerfs.unmount_target(sandbox.uid, sandbox.workspace, lazy_fallback=True)
+        except LayerfsError:
+            logger.warning(
+                "could not unmount LayerFS workspace on shutdown: %s",
+                sandbox.sandbox_id,
+                exc_info=True,
+            )
 
     # ── LayerFS workspace helpers ──
 

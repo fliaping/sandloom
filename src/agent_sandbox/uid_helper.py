@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .archive import ArchiveLimits, snapshot_directory
+from .archive import ArchiveError, ArchiveLimits, snapshot_directory
 from .supervisor import disk_usage
 from .workspace import WorkspaceFiles, open_directory
 
@@ -28,6 +28,10 @@ HELPER_TIMEOUT_SECONDS = 600.0
 
 class UidHelperError(RuntimeError):
     pass
+
+
+class SourceOpenError(OSError):
+    """The helper could not open the requested source directory."""
 
 
 def run_as_uid(
@@ -73,8 +77,14 @@ def run_as_uid(
         )
     except subprocess.TimeoutExpired as exc:
         raise UidHelperError("workspace helper timed out") from exc
+    raw_out = completed.stdout.decode(errors="replace").strip()
+    if not raw_out:
+        detail = completed.stderr.decode(errors="replace")[-500:].strip()
+        raise UidHelperError(
+            f"workspace helper exited with {completed.returncode}: {detail or 'no output'}"
+        )
     try:
-        response = json.loads(completed.stdout.decode() or "{}")
+        response = json.loads(raw_out)
     except ValueError as exc:
         raise UidHelperError(
             f"workspace helper failed: {completed.stderr.decode(errors='replace')[-500:]}"
@@ -85,6 +95,10 @@ def run_as_uid(
     message = str(response.get("message", "workspace operation failed"))
     if kind == "ValueError":
         raise ValueError(message)
+    if kind == "ArchiveError":
+        raise ArchiveError(message)
+    if kind == "SourceOpenError":
+        raise SourceOpenError(message)
     if kind == "RuntimeError":
         raise RuntimeError(message)
     raise UidHelperError(f"{kind}: {message}")
@@ -97,8 +111,15 @@ def _dispatch(request: dict[str, Any]) -> Any:
         return disk_usage(Path(request["root"]))
     if op == "archive":
         limits = ArchiveLimits(**request["limits"]) if request.get("limits") else ArchiveLimits()
-        with open_directory(Path(request["root"]), tuple(request.get("parts", ()))) as directory:
+        try:
+            ctx = open_directory(Path(request["root"]), tuple(request.get("parts", ())))
+            directory = ctx.__enter__()
+        except OSError as exc:
+            raise SourceOpenError(str(exc)) from exc
+        try:
             digest, size = snapshot_directory(directory, Path(request["archive"]), limits)
+        finally:
+            ctx.__exit__(None, None, None)
         return {"digest": digest, "size_bytes": size}
     if op == "mounted":
         # Whether the workspace directory is a live mount served to this UID.

@@ -59,18 +59,40 @@ class _Watched:
     io_budget: list[float] = field(default_factory=lambda: [0.0, 0.0])
 
 
-def is_layerfs_service(pid: int, proc: Path = Path("/proc")) -> bool:
-    """Whether pid is a LayerFS daemon or host worker serving a sandbox UID.
+def is_layerfs_service(
+    pid: int,
+    proc: Path = Path("/proc"),
+    *,
+    trusted_executables: frozenset[str] | None = None,
+) -> bool:
+    """Whether pid is a LayerFS daemon, host worker, or CLI serving a sandbox UID.
 
-    Those run as the sandbox UID but outside the sandbox's execution cgroups
-    (/sandboxes/<id>/...), in the worker's own cgroup. A sandbox process cannot
-    leave its execution cgroup, so matching both keeps a command from passing
-    itself off as a LayerFS service to escape a kill. Without cgroups every
-    process shares one cgroup and nothing is treated as a service.
+    When ``trusted_executables`` is provided, ``/proc/<pid>/exe`` must point to
+    one of those host-only binaries (which are never mounted inside Bubblewrap),
+    preventing a sandbox command from spoofing ``argv`` even when cgroup
+    delegation is off. As defense-in-depth, any process inside a sandbox
+    execution cgroup (``/sandboxes/...``) is never treated as a service.
+
+    Without ``trusted_executables``, falls back to ``cmdline`` plus an explicit
+    non-root cgroup outside ``/sandboxes/`` so a bare ``0::/`` cgroup (when
+    cgroups are disabled) is never mistakenly exempted.
     """
+    pid_dir = proc / str(pid)
     try:
-        cmdline = (proc / str(pid) / "cmdline").read_bytes()
-        cgroup = (proc / str(pid) / "cgroup").read_text()
+        cgroup = (pid_dir / "cgroup").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    paths = [line.rsplit(":", 1)[-1] for line in cgroup.splitlines() if line]
+    if not paths or any("/sandboxes/" in path for path in paths):
+        return False
+    if trusted_executables is not None:
+        try:
+            exe = os.readlink(pid_dir / "exe")
+        except OSError:
+            return False
+        return exe in trusted_executables
+    try:
+        cmdline = (pid_dir / "cmdline").read_bytes()
     except OSError:
         return False
     args = cmdline.split(b"\0")
@@ -79,12 +101,16 @@ def is_layerfs_service(pid: int, proc: Path = Path("/proc")) -> bool:
     )
     if not service:
         return False
-    paths = [line.rsplit(":", 1)[-1] for line in cgroup.splitlines() if line]
-    return bool(paths) and not any("/sandboxes/" in path for path in paths)
+    # Without executable verification, require an explicit worker cgroup rather
+    # than the bare "/" cgroup shared by every process when cgroups are off.
+    return any(path not in {"", "/"} for path in paths)
 
 
 def processes_by_uid(
-    proc: Path = Path("/proc"), *, skip_layerfs_services: bool = False
+    proc: Path = Path("/proc"),
+    *,
+    skip_layerfs_services: bool = False,
+    layerfs_executables: frozenset[str] | None = None,
 ) -> dict[int, list[int]]:
     found: dict[int, list[int]] = {}
     for entry in os.scandir(proc):
@@ -98,7 +124,9 @@ def processes_by_uid(
                     if line.startswith("Uid:"):
                         uid = int(line.split()[1])
                         break
-            if skip_layerfs_services and is_layerfs_service(int(entry.name), proc):
+            if skip_layerfs_services and is_layerfs_service(
+                int(entry.name), proc, trusted_executables=layerfs_executables
+            ):
                 continue
             found.setdefault(uid, []).append(int(entry.name))
     return found
@@ -234,6 +262,7 @@ class SandboxSupervisor:
         self.usage_fn: Callable[[Path], int] = disk_usage
         # Set by the LayerFS backend: its daemons run as the sandbox UID.
         self.skip_layerfs_services = False
+        self.layerfs_executables: frozenset[str] | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
 
@@ -310,12 +339,19 @@ class SandboxSupervisor:
 
     def _by_uid(self, uid: int) -> list[int]:
         if self.skip_layerfs_services:
-            return by_uid_for(uid, skip_layerfs_services=True)
+            return by_uid_for(
+                uid,
+                skip_layerfs_services=True,
+                layerfs_executables=self.layerfs_executables,
+            )
         return by_uid_for(uid)
 
     def _processes_by_uid(self) -> dict[int, list[int]]:
         if self.skip_layerfs_services:
-            return processes_by_uid(skip_layerfs_services=True)
+            return processes_by_uid(
+                skip_layerfs_services=True,
+                layerfs_executables=self.layerfs_executables,
+            )
         return processes_by_uid()
 
     def _tick(self, elapsed: float, now: float) -> None:
@@ -432,5 +468,13 @@ class SandboxSupervisor:
         }
 
 
-def by_uid_for(uid: int, *, skip_layerfs_services: bool = False) -> list[int]:
-    return processes_by_uid(skip_layerfs_services=skip_layerfs_services).get(uid, [])
+def by_uid_for(
+    uid: int,
+    *,
+    skip_layerfs_services: bool = False,
+    layerfs_executables: frozenset[str] | None = None,
+) -> list[int]:
+    return processes_by_uid(
+        skip_layerfs_services=skip_layerfs_services,
+        layerfs_executables=layerfs_executables,
+    ).get(uid, [])

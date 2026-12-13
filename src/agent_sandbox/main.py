@@ -10,6 +10,7 @@ from pathlib import Path
 import uvicorn
 
 from .config import Settings, get_settings
+from .layerfs import ensure_fuse_mount_capability
 from .observability import configure_logging
 
 
@@ -50,6 +51,14 @@ def main() -> None:
     try:
         settings = get_settings()
         _attach_telemetry_sink(startup_log, settings)
+        if settings.workspace_backend == "layerfs":
+            # Enter an identity-mapped user+mount namespace before uvicorn spawns
+            # threads when CAP_SYS_ADMIN is absent, so fusermount3 works in an
+            # unprivileged container without --cap-add SYS_ADMIN.
+            mount_mode = ensure_fuse_mount_capability(
+                uid_start=settings.uid_start, uid_end=settings.uid_end
+            )
+            log.info("layerfs mount_mode=%s", mount_mode)
         log.info(
             "agent-sandbox booting host=%s port=%s db_url_set=%s registry=%s",
             settings.host,

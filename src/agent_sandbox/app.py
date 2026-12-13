@@ -278,6 +278,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         from .config import get_environment_type
 
         disk = service.runtime.disk_status()
+        layerfs_backend = getattr(service.runtime, "layerfs", None)
         return {
             "status": "ok" if service.healthy and disk["available"] else "degraded",
             "mode": "agent-sandbox",
@@ -295,10 +296,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ),
                 **(
                     {
-                        "layerfs": {
-                            "store": ("postgresql" if config.layerfs_postgres_url else "sqlite"),
-                            "shared_across_workers": bool(config.layerfs_postgres_url),
-                        }
+                        "layerfs": (
+                            layerfs_backend.describe()
+                            if layerfs_backend is not None
+                            else {
+                                "store": ("postgresql" if config.layerfs_postgres_url else "sqlite"),
+                                "shared_across_workers": bool(config.layerfs_postgres_url),
+                            }
+                        )
                     }
                     if config.workspace_backend == "layerfs"
                     else {}
