@@ -106,6 +106,8 @@ type SandboxRuntime struct {
 	localLocks        *localSandboxLocks
 	diskUsageCache    sync.Map // root -> *diskUsageEntry
 	ioAccounting      bool
+	landlockMode      bool
+	landlockABI       int
 }
 
 type diskUsageEntry struct {
@@ -317,9 +319,15 @@ func (r *SandboxRuntime) Probe(ctx context.Context) (map[string]any, error) {
 	}
 	r.Supervisor.Start()
 
-	runtimeReport, err := r.Builder.Probe()
-	if err != nil {
-		return nil, err
+	wantLandlock := r.Settings.IsolationLevel == "landlock" || r.Settings.IsolationLevel == "0"
+
+	var runtimeReport map[string]any
+	var bwrapProbeErr error
+	if !wantLandlock {
+		runtimeReport, bwrapProbeErr = r.Builder.Probe()
+		if bwrapProbeErr != nil && r.Settings.IsolationLevel != "auto" {
+			return nil, bwrapProbeErr
+		}
 	}
 
 	if err := os.MkdirAll(r.Settings.WorkspaceRoot(), 0o755); err != nil {
@@ -352,6 +360,27 @@ func (r *SandboxRuntime) Probe(ctx context.Context) (map[string]any, error) {
 	}
 	probeSandbox := &LocalSandbox{SandboxID: "probe", Generation: 1, UID: r.Settings.UIDStart, Root: probeRoot}
 
+	if wantLandlock {
+		abi, llErr := r.probeLandlock(ctx, probeSandbox)
+		if llErr != nil {
+			return nil, llErr
+		}
+		return r.finishLandlockProbe(ctx, probeID, probeRoot, abi, nil)
+	}
+
+	if bwrapProbeErr != nil {
+		// In `auto` mode, if bwrap is unavailable/outdated and no namespace features were required,
+		// automatically negotiate kernel Landlock LSM isolation.
+		if len(r.Settings.IsolationRequiredFeatures) == 0 {
+			if abi, llErr := r.probeLandlock(ctx, probeSandbox); llErr == nil {
+				return r.finishLandlockProbe(ctx, probeID, probeRoot, abi, map[string]string{
+					"bubblewrap": bwrapProbeErr.Error(),
+				})
+			}
+		}
+		return nil, bwrapProbeErr
+	}
+
 	candidates := make(map[bwrap.IsolationLevel]*bwrap.InteractiveBuilder)
 	levelProbe := func(lvl bwrap.IsolationLevel) (bool, string) {
 		var failures []string
@@ -376,6 +405,15 @@ func (r *SandboxRuntime) Probe(ctx context.Context) (map[string]any, error) {
 
 	selection, err := bwrap.NegotiateIsolation(r.Settings.IsolationLevel, levelProbe)
 	if err != nil {
+		// In `auto` mode inside a default unprivileged container (seccomp blocks CLONE_NEWUSER),
+		// fall back seamlessly to kernel-enforced Landlock LSM + UID + PR_SET_NO_NEW_PRIVS + rlimits.
+		if r.Settings.IsolationLevel == "auto" && len(r.Settings.IsolationRequiredFeatures) == 0 {
+			if abi, llErr := r.probeLandlock(ctx, probeSandbox); llErr == nil {
+				return r.finishLandlockProbe(ctx, probeID, probeRoot, abi, map[string]string{
+					"bubblewrap": err.Error(),
+				})
+			}
+		}
 		return nil, err
 	}
 	r.Builder = candidates[selection.Selected]
@@ -1025,26 +1063,45 @@ func (r *SandboxRuntime) executeLocked(ctx context.Context, sb *LocalSandbox, re
 	if cwd == "" {
 		cwd = "/workspace"
 	}
-	command, err := r.Builder.Build(sb.Root, sb.UID, req.Argv, cwd, req.Env, tplMounts)
-	if err != nil {
-		return ExecResult{}, err
-	}
 
 	var leaf string
 	var sysAttr *syscall.SysProcAttr
 	closeCgFD := func() {}
+	directUID := false
 	if r.Cgroups.Active {
 		leaf, err = r.Cgroups.CreateExecution(sb.SandboxID, req.ExecID)
 		if err != nil {
 			return ExecResult{}, err
 		}
-		var direct bool
-		sysAttr, closeCgFD, direct = openCgroupSysProcAttr(leaf)
-		if !direct {
-			command = append(cgroups.PlacementPrefix(leaf), command...)
+		var directCg bool
+		sysAttr, closeCgFD, directCg, directUID = openExecSysProcAttr(leaf, sb.UID, true)
+		if !directCg {
+			// Fall back to /bin/sh placement wrapper (must run as root before setpriv).
+			directUID = false
+			sysAttr = &syscall.SysProcAttr{Setsid: true}
 		}
 	} else {
-		sysAttr = &syscall.SysProcAttr{Setsid: true}
+		sysAttr, closeCgFD, _, directUID = openExecSysProcAttr("", sb.UID, true)
+	}
+
+	var command []string
+	if r.landlockMode {
+		command, err = r.buildLandlockCommand(sb, req.Argv, cwd, req.Env, tplMounts)
+	} else if directUID {
+		command, err = r.Builder.BuildDirect(sb.Root, sb.UID, req.Argv, cwd, req.Env, tplMounts)
+	} else {
+		command, err = r.Builder.Build(sb.Root, sb.UID, req.Argv, cwd, req.Env, tplMounts)
+	}
+	if err != nil {
+		closeCgFD()
+		if leaf != "" {
+			r.Cgroups.RemoveExecution(leaf)
+		}
+		return ExecResult{}, err
+	}
+	if leaf != "" && !sysAttr.UseCgroupFD {
+		command = append(cgroups.PlacementPrefix(leaf), command...)
+	} else if !r.Cgroups.Active {
 		if ionice, err := exec.LookPath("ionice"); err == nil {
 			command = append([]string{ionice, "-c", "2", "-n", "7", "--"}, command...)
 		}

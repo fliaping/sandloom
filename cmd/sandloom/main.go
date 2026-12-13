@@ -15,6 +15,7 @@ import (
 	"github.com/fliaping/sandloom/internal/config"
 	"github.com/fliaping/sandloom/internal/doctor"
 	"github.com/fliaping/sandloom/internal/httpapi"
+	"github.com/fliaping/sandloom/internal/landlock"
 	"github.com/fliaping/sandloom/internal/layerfs"
 	"github.com/fliaping/sandloom/internal/observability"
 	"github.com/fliaping/sandloom/internal/preflight"
@@ -31,6 +32,8 @@ func main() {
 		switch os.Args[1] {
 		case "uid-helper":
 			os.Exit(workspace.RunHelperLoop())
+		case "landlock-exec":
+			os.Exit(landlock.RunCLI(os.Args[2:]))
 		case "doctor":
 			os.Exit(doctor.Run(os.Args[2:], os.Stdout))
 		}

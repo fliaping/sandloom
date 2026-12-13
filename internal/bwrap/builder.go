@@ -51,19 +51,41 @@ type SandboxCommand struct {
 	Directories    []string
 	Symlinks       []Symlink
 	OuterUID       *int
+	SkipSetpriv    bool
 	UnshareNetwork bool
 }
 
 // Builder constructs exact Bubblewrap command lines from a Profile.
 type Builder struct {
-	Profile Profile
+	Profile         Profile
+	staticMountArgs []string
 }
 
 func NewBuilder(profile Profile) (*Builder, error) {
 	if err := profile.Validate(); err != nil {
 		return nil, err
 	}
-	return &Builder{Profile: profile}, nil
+	var mountArgs []string
+	for _, parent := range mountParentDirs(profile.ReadonlyMounts) {
+		mountArgs = append(mountArgs, "--dir", parent)
+	}
+	for _, sysMount := range profile.ReadonlyMounts {
+		flag := "--ro-bind-try"
+		if _, err := os.Stat(sysMount); err == nil {
+			flag = "--ro-bind"
+		}
+		mountArgs = append(mountArgs, flag, sysMount, sysMount)
+	}
+	mountArgs = append(mountArgs,
+		"--dev", "/dev",
+		"--perms", "0700",
+		"--size", strconv.FormatInt(profile.TmpfsBytes, 10),
+		"--tmpfs", "/tmp",
+	)
+	if profile.HasFeature("private_procfs") {
+		mountArgs = append(mountArgs, "--proc", "/proc")
+	}
+	return &Builder{Profile: profile, staticMountArgs: mountArgs}, nil
 }
 
 func validateEnv(env map[string]string) error {
@@ -123,7 +145,7 @@ func (b *Builder) Build(cmd SandboxCommand) ([]string, error) {
 		"--core=0:0",
 		"--",
 	)
-	if cmd.OuterUID != nil {
+	if cmd.OuterUID != nil && !cmd.SkipSetpriv {
 		uidStr := strconv.Itoa(*cmd.OuterUID)
 		args = append(args, p.SetprivPath, "--reuid", uidStr, "--regid", uidStr, "--clear-groups", "--no-new-privs", "--")
 	}
@@ -142,26 +164,7 @@ func (b *Builder) Build(cmd SandboxCommand) ([]string, error) {
 		args = append(args, "--unshare-net")
 	}
 	args = append(args, "--die-with-parent", "--new-session", "--clearenv")
-
-	for _, parent := range mountParentDirs(p.ReadonlyMounts) {
-		args = append(args, "--dir", parent)
-	}
-	for _, sysMount := range p.ReadonlyMounts {
-		flag := "--ro-bind-try"
-		if _, err := os.Stat(sysMount); err == nil {
-			flag = "--ro-bind"
-		}
-		args = append(args, flag, sysMount, sysMount)
-	}
-	args = append(args,
-		"--dev", "/dev",
-		"--perms", "0700",
-		"--size", strconv.FormatInt(p.TmpfsBytes, 10),
-		"--tmpfs", "/tmp",
-	)
-	if p.HasFeature("private_procfs") {
-		args = append(args, "--proc", "/proc")
-	}
+	args = append(args, b.staticMountArgs...)
 	for _, dir := range cmd.Directories {
 		args = append(args, "--dir", dir)
 	}
@@ -487,4 +490,36 @@ func (ib *InteractiveBuilder) Build(
 		Directories: dirs,
 		OuterUID:    &uid,
 	})
+}
+
+// BuildDirect constructs the Bubblewrap command omitting the /usr/bin/setpriv
+// wrapper when the caller drops UID/GID/groups directly via SysProcAttr.Credential.
+func (ib *InteractiveBuilder) BuildDirect(
+	sandboxRoot string,
+	sandboxUID int,
+	argv []string,
+	cwd string,
+	userEnv map[string]string,
+	extraMounts []Mount,
+) ([]string, error) {
+	args, err := ib.Build(sandboxRoot, sandboxUID, argv, cwd, userEnv, extraMounts)
+	if err != nil {
+		return nil, err
+	}
+	// Strip the "-- setpriv --reuid ... --no-new-privs --" segment in-place.
+	for i := 0; i < len(args); i++ {
+		if args[i] == ib.Profile.SetprivPath {
+			end := i + 1
+			for end < len(args) && args[end] != "--" {
+				end++
+			}
+			if end < len(args) {
+				out := make([]string, 0, len(args)-(end-i+1))
+				out = append(out, args[:i]...)
+				out = append(out, args[end+1:]...)
+				return out, nil
+			}
+		}
+	}
+	return args, nil
 }

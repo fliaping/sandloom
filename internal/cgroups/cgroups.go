@@ -374,7 +374,11 @@ func (m *Manager) ExecutionStats(leaf string) map[string]int64 {
 }
 
 func (m *Manager) RemoveExecution(leaf string) {
-	killTree(leaf)
+	if leaf == "" {
+		return
+	}
+	_ = writeStr(filepath.Join(leaf, "cgroup.kill"), "1")
+	rmdirWithBackoff(leaf)
 }
 
 func (m *Manager) RemoveSandbox(sandboxID string) {
@@ -382,6 +386,26 @@ func (m *Manager) RemoveSandbox(sandboxID string) {
 		return
 	}
 	killTree(m.sandboxDir(sandboxID))
+}
+
+func rmdirWithBackoff(path string) {
+	wait := 200 * time.Microsecond
+	for range 120 {
+		err := unix.Rmdir(path)
+		if err == nil || errors.Is(err, unix.ENOENT) {
+			return
+		}
+		if !errors.Is(err, unix.EBUSY) {
+			return
+		}
+		time.Sleep(wait)
+		if wait < 10*time.Millisecond {
+			wait *= 2
+			if wait > 10*time.Millisecond {
+				wait = 10 * time.Millisecond
+			}
+		}
+	}
 }
 
 func (m *Manager) SandboxProcesses(sandboxID string) int {
@@ -420,16 +444,7 @@ func killTree(path string) {
 		}
 	}
 	_ = writeStr(filepath.Join(path, "cgroup.kill"), "1")
-	for range 100 {
-		err := unix.Rmdir(path)
-		if err == nil || errors.Is(err, unix.ENOENT) {
-			return
-		}
-		if !errors.Is(err, unix.EBUSY) {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	rmdirWithBackoff(path)
 }
 
 func (m *Manager) Close() {

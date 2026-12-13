@@ -213,11 +213,11 @@ func TestFullHTTPAndMCPLifecycle(t *testing.T) {
 		t.Fatalf("list dir failed: %d %s", resp.StatusCode, string(raw))
 	}
 
-	// 7. Execute command inside real Bubblewrap sandbox!
+	// 7. Execute command inside real Bubblewrap sandbox! Verify NoNewPrivs=1 and rlimit nofile=512.
 	resp = doReq(t, ts, "POST", "/api/v1/sandboxes/sbx-e2e-1/exec", token, map[string]any{
 		"exec_id":    "ex-e2e-1",
 		"generation": gen,
-		"argv":       []string{"/bin/sh", "-c", "cat /workspace/hello.txt && echo -n ':' && id -u"},
+		"argv":       []string{"/bin/sh", "-c", "cat /workspace/hello.txt && echo -n ':' && grep NoNewPrivs /proc/self/status | awk '{print $2}' | tr -d '\\n' && echo -n ':' && ulimit -n"},
 		"cwd":        "/workspace",
 	}, nil)
 	raw, _ = io.ReadAll(resp.Body)
@@ -230,9 +230,9 @@ func TestFullHTTPAndMCPLifecycle(t *testing.T) {
 	if execRes["status"] != "SUCCEEDED" {
 		t.Fatalf("expected SUCCEEDED, got %+v", execRes)
 	}
-	stdout := execRes["stdout"].(string)
-	if !strings.HasPrefix(stdout, "from-go-sandloom:") {
-		t.Fatalf("unexpected stdout: %q", stdout)
+	stdout := strings.TrimSpace(execRes["stdout"].(string))
+	if stdout != "from-go-sandloom:1:512" {
+		t.Fatalf("expected from-go-sandloom:1:512 (NoNewPrivs=1, nofile=512), got: %q", stdout)
 	}
 
 	// 8. Pre-DB worker fencing rejects stale X-Sandbox-Worker-ID

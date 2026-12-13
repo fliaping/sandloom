@@ -69,12 +69,15 @@ func ValidateRuntimeEnvironment(s *config.Settings) ([]string, error) {
 			errs = append(errs, item.label+" must be greater than 0")
 		}
 	}
-	for _, item := range []struct{ label, path string }{
-		{"bubblewrap", s.BubblewrapPath},
+	reqBins := []struct{ label, path string }{
 		{"setpriv", s.SetprivPath},
 		{"prlimit", s.PrlimitPath},
 		{"bash", s.BashPath},
-	} {
+	}
+	if s.IsolationLevel != "landlock" && s.IsolationLevel != "0" && s.IsolationLevel != "auto" {
+		reqBins = append(reqBins, struct{ label, path string }{"bubblewrap", s.BubblewrapPath})
+	}
+	for _, item := range reqBins {
 		st, err := os.Stat(item.path)
 		if err != nil || st.IsDir() || st.Mode()&0o111 == 0 {
 			errs = append(errs, fmt.Sprintf("%s is missing or not executable: %s", item.label, item.path))

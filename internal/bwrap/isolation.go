@@ -10,6 +10,7 @@ import (
 type IsolationLevel int
 
 const (
+	IsolationLandlock IsolationLevel = 0
 	IsolationBasic    IsolationLevel = 1
 	IsolationStandard IsolationLevel = 2
 	IsolationStrict   IsolationLevel = 3
@@ -17,6 +18,8 @@ const (
 
 func (l IsolationLevel) Label() string {
 	switch l {
+	case IsolationLandlock:
+		return "landlock"
 	case IsolationBasic:
 		return "basic"
 	case IsolationStandard:
@@ -29,6 +32,16 @@ func (l IsolationLevel) Label() string {
 }
 
 func (l IsolationLevel) Features() []string {
+	if l == IsolationLandlock {
+		return []string{
+			"resource_limits",
+			"no_new_privileges",
+			"uid_separation",
+			"landlock_fs",
+			"private_tmp",
+			"readonly_system_mounts",
+		}
+	}
 	basic := []string{
 		"resource_limits",
 		"no_new_privileges",
@@ -54,6 +67,8 @@ func (l IsolationLevel) Features() []string {
 
 func ParseIsolationLevel(raw string) (IsolationLevel, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "0", "landlock":
+		return IsolationLandlock, nil
 	case "1", "basic":
 		return IsolationBasic, nil
 	case "2", "standard":

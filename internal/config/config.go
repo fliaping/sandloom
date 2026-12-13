@@ -500,7 +500,7 @@ func LoadFrom(lookup func(string) (string, bool)) (*Settings, error) {
 func (s *Settings) Validate() error {
 	s.IsolationLevel = strings.ToLower(strings.TrimSpace(s.IsolationLevel))
 	switch s.IsolationLevel {
-	case "auto", "1", "basic", "2", "standard", "3", "strict":
+	case "auto", "0", "landlock", "1", "basic", "2", "standard", "3", "strict":
 	default:
 		return &ValidationError{Field: "isolation_level", Type: "value_error", Msg: "invalid isolation level"}
 	}

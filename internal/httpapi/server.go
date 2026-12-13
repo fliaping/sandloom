@@ -549,6 +549,42 @@ func (s *Server) handleProxyListFiles(w http.ResponseWriter, r *http.Request) {
 		writeValidationError(w, []string{"path", "generation"})
 		return
 	}
+	if _, isLocal, err := s.svc.ResolveLocalOwner(r.Context(), sid, gen); err == nil && isLocal {
+		limit := 200
+		if raw := q.Get("limit"); raw != "" {
+			v, err := strconv.Atoi(raw)
+			if err != nil || v < 1 || v > 10000 {
+				writeValidationError(w, []string{"limit"})
+				return
+			}
+			limit = v
+		}
+		offset := 0
+		if raw := q.Get("offset"); raw != "" {
+			v, err := strconv.Atoi(raw)
+			if err != nil || v < 0 {
+				writeValidationError(w, []string{"offset"})
+				return
+			}
+			offset = v
+		}
+		sb, err := s.svc.Runtime.Get(sid, gen)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		entries, total, hasMore, err := s.svc.Runtime.ListDirectory(sb, p, limit, offset)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		s.svc.TouchRouteDebounced(r.Context(), sid, gen)
+		writeJSON(w, http.StatusOK, map[string]any{"path": p, "entries": entries, "total": total, "has_more": hasMore})
+		return
+	} else if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	res, err := s.svc.ProxyToWorker(r.Context(), sid, gen, http.MethodGet, "/internal/v1/sandboxes/"+sid+"/files/list", nil, q, 60*time.Second)
 	if err != nil {
 		s.writeError(w, r, err)
@@ -562,6 +598,23 @@ func (s *Server) handleProxyMkdir(w http.ResponseWriter, r *http.Request) {
 	var req MakeDirectoryRequest
 	if bad := decodeAndValidate(r, &req, req.Validate); len(bad) > 0 {
 		writeValidationError(w, bad)
+		return
+	}
+	if _, isLocal, err := s.svc.ResolveLocalOwner(r.Context(), sid, req.Generation); err == nil && isLocal {
+		sb, err := s.svc.Runtime.Get(sid, req.Generation)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		if err := s.svc.Runtime.MakeDirectory(sb, req.Path, req.Parents); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		s.svc.TouchRouteDebounced(r.Context(), sid, req.Generation)
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "path": req.Path})
+		return
+	} else if err != nil {
+		s.writeError(w, r, err)
 		return
 	}
 	res, err := s.svc.ProxyToWorker(r.Context(), sid, req.Generation, http.MethodPost, "/internal/v1/sandboxes/"+sid+"/files/mkdir", req, nil, 60*time.Second)
@@ -579,6 +632,23 @@ func (s *Server) handleProxyDeletePath(w http.ResponseWriter, r *http.Request) {
 		writeValidationError(w, bad)
 		return
 	}
+	if _, isLocal, err := s.svc.ResolveLocalOwner(r.Context(), sid, req.Generation); err == nil && isLocal {
+		sb, err := s.svc.Runtime.Get(sid, req.Generation)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		if err := s.svc.Runtime.DeletePath(sb, req.Path, req.Recursive); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		s.svc.TouchRouteDebounced(r.Context(), sid, req.Generation)
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "path": req.Path})
+		return
+	} else if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	res, err := s.svc.ProxyToWorker(r.Context(), sid, req.Generation, http.MethodPost, "/internal/v1/sandboxes/"+sid+"/files/delete", req, nil, 60*time.Second)
 	if err != nil {
 		s.writeError(w, r, err)
@@ -592,6 +662,23 @@ func (s *Server) handleProxyMovePath(w http.ResponseWriter, r *http.Request) {
 	var req MovePathRequest
 	if bad := decodeAndValidate(r, &req, req.Validate); len(bad) > 0 {
 		writeValidationError(w, bad)
+		return
+	}
+	if _, isLocal, err := s.svc.ResolveLocalOwner(r.Context(), sid, req.Generation); err == nil && isLocal {
+		sb, err := s.svc.Runtime.Get(sid, req.Generation)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		if err := s.svc.Runtime.MovePath(sb, req.Source, req.Destination, req.Overwrite); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		s.svc.TouchRouteDebounced(r.Context(), sid, req.Generation)
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "source": req.Source, "destination": req.Destination})
+		return
+	} else if err != nil {
+		s.writeError(w, r, err)
 		return
 	}
 	res, err := s.svc.ProxyToWorker(r.Context(), sid, req.Generation, http.MethodPost, "/internal/v1/sandboxes/"+sid+"/files/move", req, nil, 60*time.Second)
