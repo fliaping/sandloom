@@ -34,21 +34,19 @@ import (
 	"github.com/fliaping/sandloom/internal/supervisor"
 	"github.com/fliaping/sandloom/internal/templates"
 	"github.com/fliaping/sandloom/internal/workspace"
+	"github.com/fliaping/sandloom/pkg/spi"
 )
 
 var reservedRootNames = map[string]struct{}{
 	".trash": {}, ".staging": {}, ".locks": {}, ".lifecycle-locks": {}, ".orphan-workspaces": {},
 }
 
-// LocalSandbox represents one live sandbox registered on this worker.
-type LocalSandbox struct {
-	SandboxID  string
-	Generation int64
-	UID        int
-	Root       string
-}
-
-func (s *LocalSandbox) Workspace() string { return filepath.Join(s.Root, "workspace") }
+// Aliased to pkg/spi so custom Go and cross-language ExecutionBackend plugins share exact types.
+type (
+	LocalSandbox = spi.LocalSandbox
+	ExecRequest  = spi.ExecRequest
+	ExecResult   = spi.ExecResult
+)
 
 // DormantSandbox represents a suspended sandbox whose directory remains on worker disk.
 type DormantSandbox struct {
@@ -59,29 +57,6 @@ type DormantSandbox struct {
 	Snapshot    bool
 	Templates   []templates.Record
 	Evicted     bool
-}
-
-// ExecRequest carries one command execution request into the runtime.
-type ExecRequest struct {
-	ExecID         string
-	Generation     int64
-	Argv           []string
-	Cwd            string
-	Env            map[string]string
-	TimeoutSeconds *int
-	ExecScope      *string
-}
-
-// ExecResult is the outcome of one command execution.
-type ExecResult struct {
-	ExecID     string  `json:"exec_id"`
-	Status     string  `json:"status"`
-	ExitCode   *int    `json:"exit_code"`
-	Stdout     string  `json:"stdout"`
-	Stderr     string  `json:"stderr"`
-	DurationMS *int64  `json:"duration_ms"`
-	Truncated  bool    `json:"truncated"`
-	ErrorCode  *string `json:"error_code"`
 }
 
 // SandboxRuntime implements isolated UID + cgroup v2/supervisor + Bubblewrap + optional LayerFS execution.

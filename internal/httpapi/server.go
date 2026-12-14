@@ -251,8 +251,8 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 		"reclamation":       reclamationPeriods(s.svc.Settings),
 	}
 	if s.svc.Settings.WorkspaceBackend == "layerfs" {
-		if s.svc.Runtime.Layerfs != nil {
-			workerObj["layerfs"] = s.svc.Runtime.Layerfs.Describe()
+		if lfsInfo := s.svc.Runtime.LayerfsInfo(); lfsInfo != nil {
+			workerObj["layerfs"] = lfsInfo
 		} else {
 			stKind := "sqlite"
 			if s.svc.Settings.LayerfsPostgresURL != "" {

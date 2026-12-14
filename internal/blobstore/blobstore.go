@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/fliaping/sandloom/internal/config"
+	"github.com/fliaping/sandloom/pkg/spi"
 )
 
 // ErrNotFound signals that the requested object key does not exist (bucket exists).
@@ -32,12 +33,7 @@ type UnavailableError struct {
 func (e *UnavailableError) Error() string { return "OBJECT_STORE_UNAVAILABLE" }
 
 // ObjectStore is the minimal object storage interface used by templates and dormant snapshots.
-type ObjectStore interface {
-	EnsureBucket(ctx context.Context) error
-	UploadFile(ctx context.Context, key, path string) (string, error)
-	DownloadTo(ctx context.Context, keyOrURI, destination string) error
-	Delete(ctx context.Context, keyOrURI string) error
-}
+type ObjectStore = spi.ObjectStore
 
 // S3Store is a lightweight, zero-bloat AWS SigV4 path-style S3 client compatible with AWS S3, MinIO, R2, etc.
 type S3Store struct {
@@ -86,7 +82,7 @@ func New(settings *config.Settings) (ObjectStore, error) {
 			httpClient: &http.Client{Timeout: 5 * time.Minute},
 		}, nil
 	default:
-		return nil, fmt.Errorf("plugin %q in 'agent_sandbox.object_stores' is not installed", settings.ObjectStoreBackend)
+		return spi.CreateObjectStore(settings.ObjectStoreBackend, settings.ToSPIConfig())
 	}
 }
 

@@ -24,6 +24,8 @@ import (
 	"github.com/fliaping/sandloom/internal/service"
 	"github.com/fliaping/sandloom/internal/storage"
 	"github.com/fliaping/sandloom/internal/workspace"
+	"github.com/fliaping/sandloom/pkg/spi"
+	_ "github.com/fliaping/sandloom/pkg/spi/extplugin"
 )
 
 func main() {
@@ -56,7 +58,12 @@ func runServer() int {
 		return 3
 	}
 	if settings.TelemetrySink != "" {
-		observability.Configure(filepath.Dir(startupLog), settings.TelemetrySink)
+		sink, err := spi.CreateTelemetrySink(settings.TelemetrySink, settings.ToSPIConfig())
+		if err != nil {
+			failStartup(startupLog, "telemetry_sink", err)
+			return 3
+		}
+		observability.AttachSink(settings.TelemetrySink, sink)
 	}
 
 	if settings.WorkspaceBackend == "layerfs" {
@@ -76,7 +83,7 @@ func runServer() int {
 		return 3
 	}
 
-	db, err := storage.NewSQLStore(settings)
+	db, err := storage.New(settings)
 	if err != nil {
 		failStartup(startupLog, "database", err)
 		return 3
@@ -90,7 +97,7 @@ func runServer() int {
 	}
 	defer func() { _ = reg.Close() }()
 
-	rt, err := sbxruntime.New(settings, store)
+	rt, err := sbxruntime.NewBackend(settings, store)
 	if err != nil {
 		failStartup(startupLog, "runtime", err)
 		return 3
@@ -98,6 +105,15 @@ func runServer() int {
 	defer rt.Shutdown()
 
 	svc := service.New(settings, db, reg, rt, store)
+	if settings.CredentialBroker != "" && settings.CredentialBroker != "disabled" {
+		broker, err := spi.CreateCredentialBroker(settings.CredentialBroker, settings.ToSPIConfig())
+		if err != nil {
+			failStartup(startupLog, "credential_broker", err)
+			return 3
+		}
+		defer func() { _ = broker.Close() }()
+		svc.CredentialBroker = broker
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()

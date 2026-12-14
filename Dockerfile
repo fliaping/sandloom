@@ -25,6 +25,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
+COPY pkg ./pkg
 RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/sandloom ./cmd/sandloom \
     && CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/sandloom-doctor ./cmd/sandloom-doctor
 

@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/fliaping/sandloom/pkg/spi"
 )
 
 const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
@@ -125,14 +127,8 @@ func mapFileError(err error) error {
 }
 
 // Entry describes one entry returned by Files.List.
-type Entry struct {
-	Name       string  `json:"name"`
-	Path       string  `json:"path"`
-	Type       string  `json:"type"`
-	SizeBytes  int64   `json:"size_bytes"`
-	ModifiedAt float64 `json:"modified_at"`
-	Mode       int     `json:"mode"`
-}
+// Entry describes one workspace directory entry.
+type Entry = spi.FileEntry
 
 // Files performs descriptor-relative File API operations on a workspace root.
 type Files struct {

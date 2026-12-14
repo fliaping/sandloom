@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/fliaping/sandloom/pkg/spi"
 )
 
 var (
@@ -528,9 +530,14 @@ func (s *Settings) Validate() error {
 		{"object_store_backend", &s.ObjectStoreBackend},
 		{"credential_broker", &s.CredentialBroker},
 	} {
-		*pair.val = strings.ToLower(strings.TrimSpace(*pair.val))
-		if *pair.val == "" {
+		trimmed := strings.TrimSpace(*pair.val)
+		if trimmed == "" {
 			return &ValidationError{Field: pair.field, Type: "value_error", Msg: "must not be empty"}
+		}
+		if spi.IsExternalURI(trimmed) {
+			*pair.val = trimmed
+		} else {
+			*pair.val = strings.ToLower(trimmed)
 		}
 	}
 
@@ -783,3 +790,39 @@ func loadDotEnv(path string) map[string]string {
 	}
 	return out
 }
+
+// ToSPIConfig builds a sanitized configuration view for Go and cross-language SPI plugins.
+// Deliberately omits secrets like InternalToken and database passwords.
+func (s *Settings) ToSPIConfig() spi.Config {
+	return spi.Config{
+		Raw: map[string]any{
+			"host":                  s.Host,
+			"port":                  s.Port,
+			"advertise_host":        s.AdvertiseHost,
+			"worker_endpoint":       s.WorkerEndpoint(),
+			"profile_id":            s.ProfileID,
+			"profile_hash":          s.ProfileHash,
+			"isolation_level":       s.IsolationLevel,
+			"network_mode":          s.NetworkMode,
+			"workspace_root":        s.WorkspaceRoot(),
+			"storage_mode":          s.StorageMode(),
+			"workspace_backend":     s.WorkspaceBackend,
+			"execution_backend":     s.ExecutionBackend,
+			"metadata_backend":      s.MetadataBackend,
+			"registry_backend":      s.RegistryBackend,
+			"object_store_backend":  s.ObjectStoreBackend,
+			"credential_broker":     s.CredentialBroker,
+			"telemetry_sink":        s.TelemetrySink,
+			"worker_capacity":       s.WorkerCapacity,
+			"uid_start":             s.UIDStart,
+			"uid_end":               s.UIDEnd,
+			"blobstore_endpoint":    s.BlobStoreEndpoint,
+			"blobstore_bucket":      s.BlobStoreBucket,
+			"blobstore_base_prefix": s.BlobStoreBasePrefix,
+			"blobstore_region":      s.BlobStoreRegion,
+			"heartbeat_ttl_seconds": s.HeartbeatTTLSeconds,
+			"idle_ttl_seconds":      s.IdleTTLSeconds,
+		},
+	}
+}
+

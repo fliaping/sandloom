@@ -3,6 +3,8 @@ package models
 import (
 	"encoding/json"
 	"time"
+
+	"github.com/fliaping/sandloom/pkg/spi"
 )
 
 const (
@@ -11,78 +13,13 @@ const (
 	AuditHistoryMaxBytes      = 64 * 1024
 )
 
-// LifecycleAuditEntry records one completed generation of a sandbox.
-type LifecycleAuditEntry struct {
-	Generation    int64   `json:"generation"`
-	StartedAt     *string `json:"started_at"`
-	CreatedBy     *string `json:"created_by"`
-	ReadyAt       *string `json:"ready_at"`
-	ReleasedAt    string  `json:"released_at"`
-	ReleaseReason string  `json:"release_reason"`
-	ReleasedBy    string  `json:"released_by"`
-	LifetimeMS    int64   `json:"lifetime_ms"`
-}
-
-// Route represents one authoritative sandbox routing row.
-type Route struct {
-	SandboxID              string                `json:"sandbox_id"`
-	WorkspaceScopeID       string                `json:"workspace_scope_id"`
-	WorkerID               *string               `json:"worker_id"`
-	WorkerEpoch            *string               `json:"worker_epoch"`
-	Generation             int64                 `json:"generation"`
-	SandboxUID             int                   `json:"sandbox_uid"`
-	ProfileID              string                `json:"profile_id"`
-	ProfileHash            string                `json:"profile_hash"`
-	Status                 string                `json:"status"`
-	StorageMode            string                `json:"storage_mode"`
-	LastActiveAt           *time.Time            `json:"last_active_at"`
-	CreatedAt              *time.Time            `json:"created_at"`
-	UpdatedAt              *time.Time            `json:"updated_at"`
-	GenerationStartedAt    *time.Time            `json:"generation_started_at"`
-	GenerationCreatedBy    *string               `json:"generation_created_by"`
-	ReadyAt                *time.Time            `json:"ready_at"`
-	LastReleasedGeneration *int64                `json:"last_released_generation"`
-	LastReleasedAt         *time.Time            `json:"last_released_at"`
-	LastReleaseReason      *string               `json:"last_release_reason"`
-	LastReleasedBy         *string               `json:"last_released_by"`
-	LastLifetimeMS         *int64                `json:"last_lifetime_ms"`
-	LifecycleCount         int                   `json:"lifecycle_count"`
-	TotalLifetimeMS        int64                 `json:"total_lifetime_ms"`
-	LifecycleHistory       []LifecycleAuditEntry `json:"lifecycle_history"`
-}
-
-// ExecRecord represents a row from agent_sandbox_exec.
-type ExecRecord struct {
-	SandboxID   string         `json:"sandbox_id"`
-	ExecID      string         `json:"exec_id"`
-	Generation  int64          `json:"generation"`
-	WorkerID    string         `json:"worker_id"`
-	Status      string         `json:"status"`
-	CommandJSON string         `json:"command_json,omitempty"`
-	Command     map[string]any `json:"command"`
-	ExecScope   *string        `json:"exec_scope"`
-	ExitCode    *int           `json:"exit_code"`
-	StdoutText  string         `json:"stdout_text"`
-	StderrText  string         `json:"stderr_text"`
-	Truncated   bool           `json:"truncated"`
-	StartedAt   *time.Time     `json:"started_at"`
-	FinishedAt  *time.Time     `json:"finished_at"`
-	CreatedAt   *time.Time     `json:"created_at"`
-}
-
-// WorkerRow represents a row from agent_sandbox_worker.
-type WorkerRow struct {
-	WorkerID        string     `json:"worker_id"`
-	WorkerEpoch     string     `json:"worker_epoch"`
-	Endpoint        string     `json:"endpoint"`
-	Status          string     `json:"status"`
-	Capacity        int        `json:"capacity"`
-	RunningSessions int        `json:"running_sessions"`
-	ProfileHash     string     `json:"profile_hash"`
-	HeartbeatAt     *time.Time `json:"heartbeat_at"`
-	StartedAt       *time.Time `json:"started_at"`
-	UpdatedAt       *time.Time `json:"updated_at"`
-}
+// Aliased to pkg/spi so external Go plugins and internal packages share identical types with zero conversion overhead.
+type (
+	LifecycleAuditEntry = spi.LifecycleAuditEntry
+	Route               = spi.Route
+	ExecRecord          = spi.ExecRecord
+	WorkerRow           = spi.WorkerRow
+)
 
 // UtcNow returns current time in UTC truncated to microseconds (matching Python naive UTC precision).
 func UtcNow() time.Time {

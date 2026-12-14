@@ -12,6 +12,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/fliaping/sandloom/internal/config"
+	"github.com/fliaping/sandloom/pkg/spi"
 )
 
 const (
@@ -19,67 +20,15 @@ const (
 	snapshotNote       = "Only workers with a fresh heartbeat are counted. Sessions and commands use different units: command concurrency is capped per sandbox and free slots cannot be borrowed across sandboxes. Requests over the limit are rejected; there is no persistent command queue."
 )
 
-// WorkerInfo is the heartbeat payload stored in the registry.
-type WorkerInfo struct {
-	ObservedAt                 int64          `json:"observed_at"`
-	MaxParallelExecsPerSandbox int            `json:"max_parallel_execs_per_sandbox"`
-	WorkerID                   string         `json:"worker_id"`
-	WorkerEpoch                string         `json:"worker_epoch"`
-	Endpoint                   string         `json:"endpoint"`
-	Status                     string         `json:"status"`
-	Capacity                   int            `json:"capacity"`
-	RunningSessions            int            `json:"running_sessions"`
-	RunningExecs               int            `json:"running_execs"`
-	ProfileID                  string         `json:"profile_id"`
-	ProfileHash                string         `json:"profile_hash"`
-	Environment                string         `json:"environment,omitempty"`
-	Capabilities               map[string]any `json:"capabilities,omitempty"`
-	Disk                       map[string]any `json:"disk,omitempty"`
-}
+type (
+	WorkerInfo      = spi.WorkerInfo
+	SnapshotWorker  = spi.SnapshotWorker
+	SnapshotTotals  = spi.SnapshotTotals
+	RuntimeSnapshot = spi.RuntimeSnapshot
+	Registry        = spi.Registry
+)
 
-// SnapshotWorker is the projected view returned in runtime_snapshot.
-type SnapshotWorker struct {
-	WorkerID                   string `json:"worker_id"`
-	Status                     string `json:"status"`
-	Capacity                   int    `json:"capacity"`
-	RunningSessions            int    `json:"running_sessions"`
-	RunningExecs               int    `json:"running_execs"`
-	MaxParallelExecsPerSandbox int    `json:"max_parallel_execs_per_sandbox"`
-	ObservedAt                 int64  `json:"observed_at"`
-	ProfileID                  string `json:"profile_id"`
-}
-
-type SnapshotTotals struct {
-	SessionCapacity            int `json:"session_capacity"`
-	RunningSessions            int `json:"running_sessions"`
-	RemainingSessions          int `json:"remaining_sessions"`
-	RunningExecs               int `json:"running_execs"`
-	ExistingSessionExecCap     int `json:"existing_session_exec_capacity"`
-	ExistingSessionFreeExecs   int `json:"existing_session_free_execs"`
-}
-
-type RuntimeSnapshot struct {
-	Available       bool             `json:"available"`
-	Scope           string           `json:"scope"`
-	Workers         []SnapshotWorker `json:"workers"`
-	ExcludedWorkers int              `json:"excluded_workers"`
-	Truncated       bool             `json:"truncated"`
-	Totals          *SnapshotTotals  `json:"totals"`
-	QueueLength     *int             `json:"queue_length"`
-	Note            string           `json:"note"`
-}
-
-// Registry tracks live workers and picks least-loaded candidates.
-type Registry interface {
-	Heartbeat(ctx context.Context, payload WorkerInfo) error
-	Unregister(ctx context.Context, workerID string) error
-	Get(ctx context.Context, workerID string) (*WorkerInfo, error)
-	Select(ctx context.Context, profileHash string, exclude map[string]struct{}, environment string) (*WorkerInfo, error)
-	RuntimeSnapshot(ctx context.Context) (*RuntimeSnapshot, error)
-	Close() error
-}
-
-// New creates a Memory or Redis worker registry according to settings.
+// New creates a Memory, Redis, or registered Go / cross-language SPI worker registry.
 func New(settings *config.Settings) (Registry, error) {
 	switch settings.RegistryBackend {
 	case "memory":
@@ -87,7 +36,7 @@ func New(settings *config.Settings) (Registry, error) {
 	case "redis":
 		return NewRedis(settings.RedisURL, settings.RegistryNamespace, settings.HeartbeatTTLSeconds)
 	default:
-		return nil, fmt.Errorf("plugin %q in 'agent_sandbox.registries' is not installed", settings.RegistryBackend)
+		return spi.CreateRegistry(settings.RegistryBackend, settings.ToSPIConfig())
 	}
 }
 

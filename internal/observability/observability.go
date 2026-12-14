@@ -1,6 +1,7 @@
 package observability
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/fliaping/sandloom/pkg/spi"
 )
 
 const (
@@ -90,18 +93,35 @@ func (rf *rotatingFile) close() {
 }
 
 type Logger struct {
-	mu         sync.Mutex
-	normal     []logEntry
-	errors     []logEntry
-	cond       *sync.Cond
-	stopping   bool
-	done       chan struct{}
-	infoFile   *rotatingFile
-	errFile    *rotatingFile
-	sinkName   string
-	dropped    atomic.Int64
-	fileFailed atomic.Int64
-	alive      atomic.Bool
+	mu             sync.Mutex
+	normal         []logEntry
+	errors         []logEntry
+	cond           *sync.Cond
+	stopping       bool
+	done           chan struct{}
+	infoFile       *rotatingFile
+	errFile        *rotatingFile
+	sinkName       string
+	sink           spi.TelemetrySink
+	dropped        atomic.Int64
+	fileFailed     atomic.Int64
+	sdkAccepted    atomic.Int64
+	deliveryFailed atomic.Int64
+	alive          atomic.Bool
+}
+
+// AttachSink attaches a Go or cross-language SPI TelemetrySink to the active async logger.
+func AttachSink(name string, sink spi.TelemetrySink) {
+	globalMu.Lock()
+	l := globalLogger
+	globalMu.Unlock()
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.sinkName = name
+	l.sink = sink
+	l.mu.Unlock()
 }
 
 var (
@@ -153,6 +173,13 @@ func Close() {
 	}
 	l.infoFile.close()
 	l.errFile.close()
+	l.mu.Lock()
+	s := l.sink
+	l.sink = nil
+	l.mu.Unlock()
+	if s != nil {
+		_ = s.Close()
+	}
 }
 
 func (l *Logger) loop() {
@@ -178,6 +205,7 @@ func (l *Logger) loop() {
 			l.normal = l.normal[1:]
 		}
 		stopping := l.stopping
+		sink := l.sink
 		l.mu.Unlock()
 
 		if len(batch) > 0 {
@@ -187,6 +215,15 @@ func (l *Logger) loop() {
 				infoBuf = append(infoBuf, item.line...)
 				if item.isError {
 					errBuf = append(errBuf, item.line...)
+				}
+				if sink != nil {
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					if err := sink.Emit(ctx, item.line); err != nil {
+						l.deliveryFailed.Add(1)
+					} else {
+						l.sdkAccepted.Add(1)
+					}
+					cancel()
 				}
 			}
 			_, _ = os.Stderr.Write(infoBuf)
@@ -271,8 +308,8 @@ func Status() map[string]any {
 		"sink_configured": l.sinkName != "",
 		"queue_depth":     qDepth,
 		"dropped":         l.dropped.Load(),
-		"delivery_failed": 0,
-		"sdk_accepted":    0,
+		"delivery_failed": l.deliveryFailed.Load(),
+		"sdk_accepted":    l.sdkAccepted.Load(),
 		"file_failed":     l.fileFailed.Load(),
 		"consumer_alive":  l.alive.Load(),
 	}

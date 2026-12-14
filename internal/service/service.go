@@ -27,6 +27,7 @@ import (
 	"github.com/fliaping/sandloom/internal/storage"
 	"github.com/fliaping/sandloom/internal/templates"
 	"github.com/fliaping/sandloom/internal/workspace"
+	"github.com/fliaping/sandloom/pkg/spi"
 )
 
 const (
@@ -162,14 +163,15 @@ func ExecFromRecord(rec *models.ExecRecord) runtime.ExecResult {
 
 // SandboxService coordinates Control Plane routing, fencing, lifecycle, and local worker execution.
 type SandboxService struct {
-	Settings        *config.Settings
-	Database        storage.MetadataStore
-	Registry        registry.Registry
-	Runtime         *runtime.SandboxRuntime
-	TemplateCatalog *templates.Catalog
-	WorkerEpoch     string
-	WorkerID        string
-	Capabilities    map[string]any
+	Settings         *config.Settings
+	Database         storage.MetadataStore
+	Registry         registry.Registry
+	Runtime          runtime.Runtime
+	CredentialBroker spi.CredentialBroker
+	TemplateCatalog  *templates.Catalog
+	WorkerEpoch      string
+	WorkerID         string
+	Capabilities     map[string]any
 
 	httpClient *http.Client
 
@@ -182,7 +184,7 @@ type SandboxService struct {
 	wg               sync.WaitGroup
 }
 
-func New(settings *config.Settings, db storage.MetadataStore, reg registry.Registry, rt *runtime.SandboxRuntime, store blobstore.ObjectStore) *SandboxService {
+func New(settings *config.Settings, db storage.MetadataStore, reg registry.Registry, rt runtime.Runtime, store blobstore.ObjectStore) *SandboxService {
 	transport := &http.Transport{
 		MaxIdleConns:        512,
 		MaxIdleConnsPerHost: 256,
@@ -760,7 +762,21 @@ func (s *SandboxService) Execute(
 	background bool,
 ) (runtime.ExecResult, error) {
 	if len(sensitiveEnv) > 0 {
-		return runtime.ExecResult{}, &workspace.ClientError{Msg: "sensitive environment variables not supported without a credential broker"}
+		if s.CredentialBroker == nil {
+			return runtime.ExecResult{}, &workspace.ClientError{Msg: "sensitive environment variables not supported without a credential broker"}
+		}
+		resolved, err := s.CredentialBroker.ResolveEnv(ctx, sandboxID, req.Generation, sensitiveEnv)
+		if err != nil {
+			return runtime.ExecResult{}, err
+		}
+		merged := make(map[string]string, len(req.Env)+len(resolved))
+		for k, v := range req.Env {
+			merged[k] = v
+		}
+		for k, v := range resolved {
+			merged[k] = v
+		}
+		req.Env = merged
 	}
 	sb, err := s.Runtime.Get(sandboxID, req.Generation)
 	if err != nil {
